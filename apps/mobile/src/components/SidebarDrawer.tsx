@@ -219,7 +219,6 @@ export function SidebarDrawer({
           </View>
 
           {activeSession?.mode === "normal" && hasScope("activity") && (
-          <>
           <Pressable
             onPress={() => {
               onClose();
@@ -238,6 +237,8 @@ export function SidebarDrawer({
               </View>
             )}
           </Pressable>
+          )}
+          {activeSession?.mode === "normal" && hasScope("activity") && hasScope("devices:read") && (
           <Pressable
             onPress={() => {
               onClose();
@@ -248,7 +249,6 @@ export function SidebarDrawer({
             <Text style={[theme.typography.bodyMedium, { color: c.text }]}>项目会话</Text>
             <Text style={[theme.typography.micro, { color: c.textMuted }]}>Codex</Text>
           </Pressable>
-          </>
           )}
 
           <ScrollView style={styles.list} contentContainerStyle={{ paddingBottom: 16 }}>

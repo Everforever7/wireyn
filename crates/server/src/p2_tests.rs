@@ -943,6 +943,16 @@ async fn codex_history_list_read_and_resume_guard() -> Result<()> {
         let code = auth::issue(&conn)?;
         auth::pair(&mut conn, &code, "MultiRoot PC")?
     };
+    let roots = || vec![
+        WorkspaceInfo {
+            path: r"S:\Projects\wireyn".into(),
+            name: "wireyn".into(),
+        },
+        WorkspaceInfo {
+            path: r"S:\Projects\other".into(),
+            name: "other".into(),
+        },
+    ];
     let idle_thread = ExternalThreadSummary {
         thread_id: "th-idle".into(),
         title: "重构存档逻辑".into(),
@@ -985,16 +995,7 @@ async fn codex_history_list_read_and_resume_guard() -> Result<()> {
                 ],
                 active_run: None,
                 events: vec![],
-                workspaces: vec![
-                    WorkspaceInfo {
-                        path: r"S:\Projects\wireyn".into(),
-                        name: "wireyn".into(),
-                    },
-                    WorkspaceInfo {
-                        path: r"S:\Projects\other".into(),
-                        name: "other".into(),
-                    },
-                ],
+                workspaces: roots(),
                 threads: Some(vec![idle_thread.clone(), active_thread.clone()]),
                 thread_reads: vec![],
             },
@@ -1039,7 +1040,7 @@ async fn codex_history_list_read_and_resume_guard() -> Result<()> {
                     capabilities: vec!["managed".into(), "history".into(), "resume".into()],
                     active_run: None,
                     events: vec![],
-                    workspaces: vec![],
+                    workspaces: roots(),
                     threads: None,
                     thread_reads: vec![],
                 })
@@ -1059,7 +1060,7 @@ async fn codex_history_list_read_and_resume_guard() -> Result<()> {
                         capabilities: vec!["managed".into(), "history".into(), "resume".into()],
                         active_run: None,
                         events: vec![],
-                        workspaces: vec![],
+                        workspaces: roots(),
                         threads: None,
                         thread_reads: vec![ThreadReadResult {
                             request_id: read_req.request_id.clone(),
@@ -1152,7 +1153,7 @@ async fn codex_history_list_read_and_resume_guard() -> Result<()> {
                 capabilities: vec!["managed".into(), "history".into(), "resume".into()],
                 active_run: None,
                 events: vec![],
-                workspaces: vec![],
+                workspaces: roots(),
                 threads: None,
                 thread_reads: vec![],
             },

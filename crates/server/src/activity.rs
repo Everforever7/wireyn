@@ -123,6 +123,31 @@ pub struct CreateActivityInput {
     pub notify_on_complete: bool,
 }
 
+// A follow-up must retain the original target even when the device has multiple roots.
+fn submit_next_step(
+    db: &Connection,
+    activity_id: &str,
+    request_id: &str,
+    device_id: &str,
+    prompt: &str,
+) -> Result<String> {
+    let (workspace, resume): (Option<String>, Option<String>) = db.query_row(
+        "SELECT t.workspace, t.resume_thread_id FROM activity_runs ar
+         JOIN tasks t ON t.id = ar.task_id
+         WHERE ar.activity_id = ?1 AND ar.step_no = 1 AND t.device_id = ?2",
+        params![activity_id, device_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    store::submit_with_options(
+        db,
+        request_id,
+        device_id,
+        prompt,
+        workspace.as_deref(),
+        resume.as_deref(),
+    )
+}
+
 // Keep activity_runs.prompt raw for replay and repetition checks.
 fn worker_prompt(prompt: &str, constraints: &[String], original: Option<&str>) -> String {
     let mut text = prompt.to_owned();
@@ -1096,8 +1121,9 @@ pub fn perform_action(
                 }
             } else {
                 let next_step = last_run.step_no + 1;
-                let task_id = store::submit(&tx, request_id, device_id, &task_prompt)
-                    .map_err(|e| ApiError::conflict(e.to_string()))?;
+                let task_id =
+                    submit_next_step(&tx, activity_id, request_id, device_id, &task_prompt)
+                        .map_err(|e| ApiError::conflict(e.to_string()))?;
                 let run_id: String =
                     tx.query_row("SELECT run_id FROM tasks WHERE id = ?1", [&task_id], |r| {
                         r.get(0)
@@ -1731,7 +1757,7 @@ pub fn apply_goal_continue(
     };
     let next_step = step_no + 1;
     let request_id = format!("activity:{activity_id}:step:{next_step}");
-    let task_id = store::submit(&tx, &request_id, device_id, &task_prompt)?;
+    let task_id = submit_next_step(&tx, activity_id, &request_id, device_id, &task_prompt)?;
     let run_id: String =
         tx.query_row("SELECT run_id FROM tasks WHERE id = ?1", [&task_id], |r| {
             r.get(0)

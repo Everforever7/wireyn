@@ -10,7 +10,7 @@ use wireyn_protocol::{ExternalThreadDetail, ExternalThreadSummary, WorkspaceInfo
 use crate::{
     App,
     activity::{self, ActivityDetail, CreateActivityInput},
-    auth::Principal,
+    auth::{self, Principal},
     error::ApiError,
     store,
 };
@@ -50,7 +50,10 @@ fn default_true() -> bool {
     true
 }
 
-pub fn load_device_workspaces(db: &Connection, device_id: &str) -> Result<Vec<WorkspaceInfo>, ApiError> {
+pub fn load_device_workspaces(
+    db: &Connection,
+    device_id: &str,
+) -> Result<Vec<WorkspaceInfo>, ApiError> {
     let mut stmt = db.prepare(
         "SELECT path, name FROM device_workspaces WHERE device_id = ?1 ORDER BY rowid ASC",
     )?;
@@ -75,7 +78,7 @@ pub fn load_device_threads(
     let dev_row: Option<(String, bool, String)> = db
         .query_row(
             "SELECT name, (revoked = 0 AND last_seen >= ?1), capabilities
-             FROM devices WHERE id = ?2",
+             FROM devices WHERE id = ?2 AND revoked = 0",
             params![online_cutoff, device_id],
             |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?)),
         )
@@ -89,10 +92,14 @@ pub fn load_device_threads(
         .and_then(|s| s.parse::<i64>().ok());
 
     let cwd_filter = cwd.map(str::trim).filter(|s| !s.is_empty());
-    let q_filter = q
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("%{}%", s.to_lowercase()));
+    let q_filter = q.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+        let escaped = s
+            .to_lowercase()
+            .replace('!', "!!")
+            .replace('%', "!%")
+            .replace('_', "!_");
+        format!("%{escaped}%")
+    });
 
     let mut stmt = db.prepare(
         "SELECT thread_id, title, preview, cwd, updated_at, created_at,
@@ -100,8 +107,10 @@ pub fn load_device_threads(
          FROM device_threads
          WHERE device_id = ?1
            AND (?2 IS NULL OR LOWER(cwd) = LOWER(?2))
-           AND (?3 IS NULL OR LOWER(title) LIKE ?3 OR LOWER(preview) LIKE ?3 OR LOWER(cwd) LIKE ?3)
-         ORDER BY updated_at DESC",
+           AND (?3 IS NULL OR LOWER(title) LIKE ?3 ESCAPE '!'
+                OR LOWER(preview) LIKE ?3 ESCAPE '!'
+                OR LOWER(cwd) LIKE ?3 ESCAPE '!')
+         ORDER BY updated_at DESC, created_at DESC, thread_id ASC",
     )?;
     let mut rows = stmt.query(params![device_id, cwd_filter, q_filter.as_deref()])?;
     let mut threads = Vec::new();
@@ -140,7 +149,8 @@ pub fn get_thread_summary(
     db.query_row(
         "SELECT thread_id, title, preview, cwd, updated_at, created_at,
                 originator, model, git_branch, status, active_warning
-         FROM device_threads WHERE device_id = ?1 AND thread_id = ?2",
+         FROM device_threads WHERE device_id = ?1 AND thread_id = ?2
+           AND EXISTS (SELECT 1 FROM devices WHERE id = ?1 AND revoked = 0)",
         params![device_id, thread_id],
         |r| {
             Ok(ExternalThreadSummary {
@@ -169,36 +179,58 @@ pub fn get_cached_thread_detail(
     max_age_secs: i64,
 ) -> Result<Option<ExternalThreadDetail>, ApiError> {
     let cutoff = now() - max_age_secs;
-    let json: Option<String> = db
+    let cached: Option<(String, i64)> = db
         .query_row(
-            "SELECT detail_json FROM thread_read_requests
-             WHERE device_id = ?1 AND thread_id = ?2
-               AND status = 'completed' AND updated_at >= ?3 AND detail_json IS NOT NULL
-             ORDER BY updated_at DESC LIMIT 1",
+            "SELECT reads.detail_json, threads.updated_at
+             FROM thread_read_requests reads
+             JOIN device_threads threads
+               ON threads.device_id = reads.device_id AND threads.thread_id = reads.thread_id
+             WHERE reads.device_id = ?1 AND reads.thread_id = ?2
+               AND reads.status = 'completed' AND reads.updated_at >= ?3
+               AND reads.detail_json IS NOT NULL
+             ORDER BY reads.updated_at DESC LIMIT 1",
             params![device_id, thread_id, cutoff],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    match json {
-        Some(raw) => Ok(Some(
-            serde_json::from_str(&raw).map_err(ApiError::internal)?,
-        )),
+    match cached {
+        Some((raw, current_updated_at)) => {
+            let detail: ExternalThreadDetail =
+                serde_json::from_str(&raw).map_err(ApiError::internal)?;
+            if detail.summary.thread_id != thread_id
+                || detail.summary.updated_at < current_updated_at
+            {
+                Ok(None)
+            } else {
+                Ok(Some(detail))
+            }
+        }
         None => Ok(None),
     }
+}
+
+fn require_history_access(db: &Connection, principal: &Principal) -> Result<(), ApiError> {
+    principal.require_live(db, auth::SCOPE_ACTIVITY)?;
+    principal.require_live(db, auth::SCOPE_DEVICES_READ)
 }
 
 pub async fn list_with_optional_refresh(
     app: &App,
     device_id: String,
     query: DeviceThreadsQuery,
+    principal: Principal,
 ) -> Result<DeviceThreadsResponse, ApiError> {
     let did = device_id.clone();
+    let actor = principal.clone();
     let initial = app
-        .query_raw(move |db| load_device_threads(db, &did, None, None))
+        .query_raw(move |db| {
+            require_history_access(db, &actor)?;
+            load_device_threads(db, &did, None, None)
+        })
         .await?;
 
-    if query.refresh && initial.device_online && initial.capabilities.iter().any(|c| c == "history") {
-        let prev_synced = initial.synced_at.unwrap_or(0);
+    if query.refresh && initial.device_online && initial.capabilities.iter().any(|c| c == "history")
+    {
         let did = device_id.clone();
         app.query_raw(move |db| {
             store::set_meta(db, &format!("refresh_threads:{did}"), "1").map_err(ApiError::from)
@@ -208,14 +240,12 @@ pub async fn list_with_optional_refresh(
         while tokio::time::Instant::now() < deadline {
             let notified = app.thread_notify.notified();
             let did = device_id.clone();
-            let cur = app
+            let refresh = app
                 .query_raw(move |db| {
-                    store::get_meta(db, &format!("threads_synced_at:{did}"))
-                        .map(|o| o.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0))
-                        .map_err(ApiError::from)
+                    store::get_meta(db, &format!("refresh_threads:{did}")).map_err(ApiError::from)
                 })
                 .await?;
-            if cur > prev_synced {
+            if refresh.as_deref() != Some("1") {
                 break;
             }
             let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -230,18 +260,24 @@ pub async fn list_with_optional_refresh(
 
     let cwd = query.cwd;
     let q = query.q;
-    app.query_raw(move |db| load_device_threads(db, &device_id, cwd.as_deref(), q.as_deref()))
-        .await
+    app.query_raw(move |db| {
+        require_history_access(db, &principal)?;
+        load_device_threads(db, &device_id, cwd.as_deref(), q.as_deref())
+    })
+    .await
 }
 
 pub async fn read_thread_on_demand(
     app: &App,
     device_id: String,
     thread_id: String,
+    principal: Principal,
 ) -> Result<ExternalThreadDetail, ApiError> {
     let (did, tid) = (device_id.clone(), thread_id.clone());
+    let actor = principal.clone();
     let (cached, online, has_history) = app
         .query_raw(move |db| {
+            require_history_access(db, &actor)?;
             let _summary = get_thread_summary(db, &did, &tid)?;
             let cached = get_cached_thread_detail(db, &did, &tid, 10)?;
             let (online, caps_json): (bool, String) = db.query_row(
@@ -266,7 +302,10 @@ pub async fn read_thread_on_demand(
 
     let req_id = Uuid::new_v4().to_string();
     let (rid, did, tid) = (req_id.clone(), device_id.clone(), thread_id.clone());
+    let actor = principal.clone();
     app.query_raw(move |db| {
+        require_history_access(db, &actor)?;
+        get_thread_summary(db, &did, &tid)?;
         let ts = now();
         db.execute(
             "INSERT INTO thread_read_requests(request_id, device_id, thread_id, status, created_at, updated_at)
@@ -281,8 +320,12 @@ pub async fn read_thread_on_demand(
     while tokio::time::Instant::now() < deadline {
         let notified = app.thread_notify.notified();
         let rid = req_id.clone();
+        let actor = principal.clone();
+        let (did, tid) = (device_id.clone(), thread_id.clone());
         let row: (String, Option<String>, Option<String>) = app
             .query_raw(move |db| {
+                require_history_access(db, &actor)?;
+                get_thread_summary(db, &did, &tid)?;
                 db.query_row(
                     "SELECT status, detail_json, error FROM thread_read_requests WHERE request_id = ?1",
                     [rid],
@@ -293,8 +336,17 @@ pub async fn read_thread_on_demand(
             .await?;
         match row.0.as_str() {
             "completed" => {
-                let raw = row.1.ok_or_else(|| ApiError::internal(anyhow::anyhow!("missing thread detail")))?;
-                return serde_json::from_str(&raw).map_err(ApiError::internal);
+                let raw = row
+                    .1
+                    .ok_or_else(|| ApiError::internal(anyhow::anyhow!("missing thread detail")))?;
+                let detail: ExternalThreadDetail =
+                    serde_json::from_str(&raw).map_err(ApiError::internal)?;
+                if detail.summary.thread_id != thread_id {
+                    return Err(ApiError::internal(anyhow::anyhow!(
+                        "cached thread detail does not match requested thread"
+                    )));
+                }
+                return Ok(detail);
             }
             "failed" => {
                 return Err(ApiError::conflict(
@@ -328,11 +380,73 @@ pub fn resume_thread(
     if prompt.is_empty() || prompt.len() > 65_536 {
         return Err(ApiError::bad_request("prompt must be 1..=65536 bytes"));
     }
+    require_history_access(db, principal)?;
+
     let session_id = req.session_id.as_deref().unwrap_or("main");
+    let client_id = match principal {
+        Principal::Owner => None,
+        Principal::Client { id, .. } => Some(id.as_str()),
+    };
+    let explicit_title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let existing_aid = db
+        .query_row(
+            "SELECT ar.activity_id
+             FROM tasks t
+             JOIN activity_runs ar ON ar.task_id = t.id
+             JOIN activities a ON a.id = ar.activity_id
+             WHERE t.request_id = ?1
+               AND a.device_id = ?2
+               AND t.resume_thread_id = ?3
+               AND a.goal = ?4
+               AND a.session_id = ?5
+               AND a.notify_on_complete = ?6
+               AND json_extract(a.auth_scope, '$.source') = 'resume_thread'
+               AND json_extract(a.auth_scope, '$.device_id') = ?2
+               AND json_extract(a.auth_scope, '$.client_id') IS ?7
+               AND (?8 IS NULL OR a.title = ?8)
+             ORDER BY ar.step_no ASC LIMIT 1",
+            params![
+                request_id,
+                device_id,
+                thread_id,
+                prompt,
+                session_id,
+                i64::from(req.notify_on_complete),
+                client_id,
+                explicit_title
+            ],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(existing_aid) = existing_aid {
+        return activity::get_activity(db, &existing_aid);
+    }
+    let request_id_used: bool = db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM tasks WHERE request_id = ?1
+             UNION ALL SELECT 1 FROM actions WHERE id = ?1
+             UNION ALL SELECT 1 FROM activity_cancellations WHERE request_id = ?1
+         )",
+        [request_id],
+        |r| r.get(0),
+    )?;
+    if request_id_used {
+        return Err(ApiError::conflict(
+            "request_id was already used for a different operation",
+        ));
+    }
+
     let session_mode: Option<String> = db
-        .query_row("SELECT mode FROM sessions WHERE id = ?1", [session_id], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT mode FROM sessions WHERE id = ?1",
+            [session_id],
+            |r| r.get(0),
+        )
         .optional()?;
     let Some(mode) = session_mode else {
         return Err(ApiError::not_found("session not found"));
@@ -341,20 +455,6 @@ pub fn resume_thread(
         return Err(ApiError::conflict(
             "temporary sessions cannot resume persistent Codex threads",
         ));
-    }
-
-    // Idempotency: if this request_id already created a resumed activity, return it directly.
-    if let Some(existing_aid) = db
-        .query_row(
-            "SELECT ar.activity_id FROM activity_runs ar
-             JOIN tasks t ON t.id = ar.task_id
-             WHERE t.request_id = ?1",
-            [request_id],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-    {
-        return activity::get_activity(db, &existing_aid);
     }
 
     let (revoked, caps_json): (bool, String) = db
@@ -370,7 +470,9 @@ pub fn resume_thread(
     }
     let caps: Vec<String> = serde_json::from_str(&caps_json).unwrap_or_default();
     if !caps.iter().any(|c| c == "resume") {
-        return Err(ApiError::conflict("device does not support resuming threads"));
+        return Err(ApiError::conflict(
+            "device does not support resuming threads",
+        ));
     }
 
     let summary = get_thread_summary(db, device_id, thread_id)?;
@@ -381,16 +483,7 @@ pub fn resume_thread(
         ));
     }
 
-    let client_id = match principal {
-        Principal::Owner => None,
-        Principal::Client { id, .. } => Some(id.as_str()),
-    };
-    let title = req
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&summary.title);
+    let title = explicit_title.unwrap_or(&summary.title);
 
     activity::create_activity_with_request(
         db,

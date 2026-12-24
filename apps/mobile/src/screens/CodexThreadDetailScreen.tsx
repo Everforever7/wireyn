@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -13,7 +13,7 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { WireynApiError, type ExternalThreadDetail } from "@wireyn/client";
-import { formatRelativeTime } from "../logic/format.ts";
+import { formatRelativeTime, randomRequestId } from "../logic/format.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { useWireyn } from "../store/WireynProvider.tsx";
 
@@ -32,18 +32,35 @@ export function CodexThreadDetailScreen({
 }: Props) {
   const { theme } = useTheme();
   const c = theme.colors;
-  const { activeSession, hasScope, loadDeviceThreadDetail, resumeDeviceThread } = useWireyn();
+  const {
+    activeSession,
+    devices,
+    hasScope,
+    loadDeviceThreadDetail,
+    resumeDeviceThread,
+  } = useWireyn();
 
   const [detail, setDetail] = useState<ExternalThreadDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [prompt, setPrompt] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const resumeRequestRef = useRef<{ key: string; requestId: string } | null>(null);
 
-  const canResume = hasScope("activity") && activeSession?.mode !== "temporary";
+  const device = devices.find((candidate) => candidate.device_id === deviceId);
+  const resumeCapabilityMissing = Boolean(
+    !device || device.revoked || !device.capabilities.includes("resume"),
+  );
+  const canResume =
+    hasScope("activity") &&
+    hasScope("devices:read") &&
+    activeSession?.mode === "normal" &&
+    !resumeCapabilityMissing;
 
   useEffect(() => {
     let alive = true;
+    setDetail(null);
     setLoading(true);
     setError(null);
     loadDeviceThreadDetail(deviceId, threadId)
@@ -59,7 +76,7 @@ export function CodexThreadDetailScreen({
     return () => {
       alive = false;
     };
-  }, [deviceId, threadId, loadDeviceThreadDetail]);
+  }, [deviceId, threadId, loadDeviceThreadDetail, loadAttempt]);
 
   const submitResume = async (forceIfActive: boolean) => {
     const text = prompt.trim();
@@ -69,12 +86,20 @@ export function CodexThreadDetailScreen({
     try {
       const targetSessionId =
         activeSession && activeSession.mode === "normal" ? activeSession.id : "main";
+      const requestKey = JSON.stringify([deviceId, threadId, targetSessionId, text]);
+      const requestId =
+        resumeRequestRef.current?.key === requestKey
+          ? resumeRequestRef.current.requestId
+          : randomRequestId("resume");
+      resumeRequestRef.current = { key: requestKey, requestId };
       const created = await resumeDeviceThread(deviceId, threadId, {
+        request_id: requestId,
         prompt: text,
         session_id: targetSessionId,
         force_if_active: forceIfActive,
         notify_on_complete: true,
       });
+      resumeRequestRef.current = null;
       setPrompt("");
       onResumedActivity(created.id);
     } catch (err) {
@@ -143,6 +168,16 @@ export function CodexThreadDetailScreen({
           <Text style={[theme.typography.body, { color: c.statusDanger }]}>
             {error ?? "未找到该会话。"}
           </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="重试加载会话详情"
+            onPress={() => setLoadAttempt((value) => value + 1)}
+            style={[styles.retryBtn, { backgroundColor: c.surfaceMuted }]}
+          >
+            <Text style={[theme.typography.captionMedium, { color: c.text }]}>
+              重试
+            </Text>
+          </Pressable>
         </View>
       ) : (
         <KeyboardAvoidingView
@@ -173,7 +208,28 @@ export function CodexThreadDetailScreen({
 
             {error && (
               <View style={[styles.banner, { backgroundColor: c.statusDangerBg }]}>
-                <Text style={[theme.typography.caption, { color: c.statusDanger }]}>{error}</Text>
+                <Text
+                  style={[
+                    theme.typography.caption,
+                    { color: c.statusDanger, flex: 1 },
+                  ]}
+                >
+                  {error}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="重试加载会话详情"
+                  onPress={() => setLoadAttempt((value) => value + 1)}
+                >
+                  <Text
+                    style={[
+                      theme.typography.captionMedium,
+                      { color: c.statusDanger },
+                    ]}
+                  >
+                    重试
+                  </Text>
+                </Pressable>
               </View>
             )}
 
@@ -286,7 +342,9 @@ export function CodexThreadDetailScreen({
               <Text style={[theme.typography.caption, { color: c.textSecondary }]}>
                 {activeSession?.mode === "temporary"
                   ? "临时会话中为只读模式，切回普通会话可继续此 Codex 会话。"
-                  : "当前凭据无续聊权限，仅支持只读查看。"}
+                  : resumeCapabilityMissing
+                    ? "该设备当前不支持续聊或已撤销，仅支持只读查看。"
+                    : "当前凭据无续聊权限，仅支持只读查看。"}
               </Text>
             </View>
           )}
@@ -332,6 +390,15 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 8,
     marginBottom: 12,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+  },
+  retryBtn: {
+    borderRadius: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    marginTop: 14,
   },
   userRow: {
     alignItems: "flex-end",

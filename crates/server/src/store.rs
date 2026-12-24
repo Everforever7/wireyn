@@ -285,9 +285,26 @@ pub fn sync(db: &mut Connection, device: &str, req: SyncRequest) -> Result<SyncR
         refresh_threads: false,
         thread_reads: vec![],
     };
-    if !req.workspaces.is_empty() {
-        tx.execute("DELETE FROM device_workspaces WHERE device_id = ?1", [device])?;
-        for ws in req.workspaces.iter().take(64) {
+    let has_history = req.capabilities.iter().any(|c| c == "history");
+    // The node sends its complete root set on every heartbeat. Invalidate the
+    // previous snapshot immediately, even if the new scan hasn't finished yet.
+    let previous = crate::threads::load_device_workspaces(&tx, device)
+        .map_err(|err| anyhow::anyhow!("cannot load device workspaces: {err:?}"))?;
+    if previous != req.workspaces {
+        tx.execute("DELETE FROM device_threads WHERE device_id = ?1", [device])?;
+        tx.execute(
+            "DELETE FROM thread_read_requests WHERE device_id = ?1",
+            [device],
+        )?;
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            [format!("threads_synced_at:{device}")],
+        )?;
+        tx.execute(
+            "DELETE FROM device_workspaces WHERE device_id = ?1",
+            [device],
+        )?;
+        for ws in &req.workspaces {
             if !ws.path.trim().is_empty() {
                 tx.execute(
                     "INSERT OR REPLACE INTO device_workspaces(device_id, path, name) VALUES (?1, ?2, ?3)",
@@ -296,7 +313,10 @@ pub fn sync(db: &mut Connection, device: &str, req: SyncRequest) -> Result<SyncR
             }
         }
     }
-    if let Some(threads) = req.threads.as_ref() {
+    if let Some(threads) = req.threads.as_ref()
+        && has_history
+        && !req.workspaces.is_empty()
+    {
         tx.execute("DELETE FROM device_threads WHERE device_id = ?1", [device])?;
         for th in threads.iter().take(200) {
             tx.execute(
@@ -321,11 +341,27 @@ pub fn sync(db: &mut Connection, device: &str, req: SyncRequest) -> Result<SyncR
                 ],
             )?;
         }
-        set_meta(&tx, &format!("threads_synced_at:{device}"), &now_ts.to_string())?;
+        set_meta(
+            &tx,
+            &format!("threads_synced_at:{device}"),
+            &now_ts.to_string(),
+        )?;
         set_meta(&tx, &format!("refresh_threads:{device}"), "0")?;
     }
+    tx.execute(
+        "DELETE FROM thread_read_requests WHERE device_id = ?1 AND updated_at < ?2",
+        params![device, now_ts - 3600],
+    )?;
     for res in &req.thread_reads {
         let (status, detail_json, error) = if let Some(detail) = &res.detail {
+            ensure!(
+                res.error.is_none(),
+                "thread read result cannot contain both detail and error"
+            );
+            ensure!(
+                detail.summary.thread_id == res.thread_id,
+                "thread read detail does not match result thread_id"
+            );
             ("completed", Some(serde_json::to_string(detail)?), None)
         } else {
             (
@@ -339,25 +375,57 @@ pub fn sync(db: &mut Connection, device: &str, req: SyncRequest) -> Result<SyncR
                 ),
             )
         };
-        tx.execute(
+        let updated = tx.execute(
             "UPDATE thread_read_requests
              SET status = ?3, detail_json = ?4, error = ?5, updated_at = ?6
-             WHERE request_id = ?1 AND device_id = ?2",
-            params![res.request_id, device, status, detail_json, error, now_ts],
+             WHERE request_id = ?1 AND device_id = ?2 AND thread_id = ?7
+               AND status IN ('pending', 'dispatched')",
+            params![
+                res.request_id,
+                device,
+                status,
+                detail_json,
+                error,
+                now_ts,
+                res.thread_id
+            ],
         )?;
+        if updated == 0 {
+            let prior = tx
+                .query_row(
+                    "SELECT status, detail_json, error FROM thread_read_requests
+                     WHERE request_id = ?1 AND device_id = ?2 AND thread_id = ?3",
+                    params![res.request_id, device, res.thread_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            // A late response to a purged request must never block node heartbeats.
+            if let Some(prior) = prior {
+                ensure!(
+                    prior == (status.to_owned(), detail_json, error),
+                    "thread read result does not match its request"
+                );
+            }
+        }
     }
     let refresh_key = format!("refresh_threads:{device}");
     if get_meta(&tx, &refresh_key)?.as_deref() == Some("1") {
-        set_meta(&tx, &refresh_key, "0")?;
         reply.refresh_threads = true;
     }
-    if req.capabilities.iter().any(|c| c == "history") {
+    if has_history {
         let mut stmt = tx.prepare(
             "SELECT request_id, thread_id FROM thread_read_requests
-             WHERE device_id = ?1 AND status = 'pending' AND created_at >= ?2
+             WHERE device_id = ?1 AND created_at >= ?2
+               AND (status = 'pending' OR (status = 'dispatched' AND updated_at <= ?3))
              ORDER BY created_at ASC LIMIT 4",
         )?;
-        let mut rows = stmt.query(params![device, now_ts - 30])?;
+        let mut rows = stmt.query(params![device, now_ts - 30, now_ts - 3])?;
         let mut pending_reads = Vec::new();
         while let Some(row) = rows.next()? {
             pending_reads.push(ThreadReadRequest {
@@ -414,9 +482,17 @@ pub fn sync(db: &mut Connection, device: &str, req: SyncRequest) -> Result<SyncR
         reply.job = tx
             .query_row(
                 "UPDATE tasks SET state='dispatched',instance=?1
- WHERE id=(SELECT id FROM tasks WHERE device_id=?2 AND state='queued' ORDER BY rowid LIMIT 1)
+ WHERE id=(SELECT id FROM tasks WHERE device_id=?2 AND state='queued'
+   AND (workspace IS NULL OR ?3)
+   AND (resume_thread_id IS NULL OR ?4)
+   ORDER BY rowid LIMIT 1)
  RETURNING id,run_id,prompt,workspace,resume_thread_id",
-                params![instance, device],
+                params![
+                    instance,
+                    device,
+                    has_history,
+                    req.capabilities.iter().any(|s| s == "resume")
+                ],
                 |r| {
                     Ok(Job {
                         task_id: r.get(0)?,
@@ -436,6 +512,15 @@ pub fn sync(db: &mut Connection, device: &str, req: SyncRequest) -> Result<SyncR
 pub fn revoke(db: &mut Connection, device: &str) -> Result<()> {
     let tx = db.transaction()?;
     ensure!(auth::revoke(&tx, device)?);
+    tx.execute(
+        "DELETE FROM thread_read_requests WHERE device_id = ?",
+        [device],
+    )?;
+    tx.execute("DELETE FROM device_threads WHERE device_id = ?", [device])?;
+    tx.execute(
+        "DELETE FROM device_workspaces WHERE device_id = ?",
+        [device],
+    )?;
     tx.execute("UPDATE tasks SET state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'unknown' END WHERE device_id=? AND state IN ('queued','dispatched','running')",[device])?;
     tx.execute("UPDATE approvals SET state='closed' WHERE run_id IN (SELECT run_id FROM tasks WHERE device_id=?) AND state IN ('pending','submitted')",[device])?;
     tx.commit()?;

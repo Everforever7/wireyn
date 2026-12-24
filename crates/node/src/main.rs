@@ -1,7 +1,13 @@
 mod store;
 mod worker;
 
-use std::{collections::HashSet, env, net::IpAddr, path::PathBuf, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    env,
+    net::IpAddr,
+    path::PathBuf,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, StatusCode, Url, redirect::Policy};
@@ -110,15 +116,16 @@ async fn while_running<T>(
 
 fn spawn_list_threads(
     roots: AuthorizedRoots,
-    tx: mpsc::Sender<Vec<ExternalThreadSummary>>,
+    tx: mpsc::Sender<Option<Vec<ExternalThreadSummary>>>,
 ) {
     tokio::spawn(async move {
         match wireyn_codex::list_threads(&roots, 100).await {
             Ok(list) => {
-                let _ = tx.send(list).await;
+                let _ = tx.send(Some(list)).await;
             }
             Err(err) => {
                 eprintln!("读取 Codex 会话列表失败: {err:#}");
+                let _ = tx.send(None).await;
             }
         }
     });
@@ -148,6 +155,21 @@ fn spawn_read_thread(
     });
 }
 
+fn start_queued_reads(
+    roots: &AuthorizedRoots,
+    queue: &mut VecDeque<ThreadReadRequest>,
+    active_reads: &mut usize,
+    tx: &mpsc::Sender<ThreadReadResult>,
+) {
+    while *active_reads < 2 {
+        let Some(req) = queue.pop_front() else {
+            break;
+        };
+        *active_reads += 1;
+        spawn_read_thread(roots.clone(), req, tx.clone());
+    }
+}
+
 fn main() -> Result<()> {
     let token = env::var("WIREYN_NODE_TOKEN").context("缺少 WIREYN_NODE_TOKEN")?;
     ensure!(!token.trim().is_empty(), "WIREYN_NODE_TOKEN 不能为空");
@@ -169,9 +191,10 @@ async fn run(token: String) -> Result<()> {
     let mut worker: Option<Worker> = None;
     let mut retry = 1;
 
-    let (threads_tx, mut threads_rx) = mpsc::channel::<Vec<ExternalThreadSummary>>(2);
+    let (threads_tx, mut threads_rx) = mpsc::channel::<Option<Vec<ExternalThreadSummary>>>(2);
     let (reads_tx, mut reads_rx) = mpsc::channel::<ThreadReadResult>(8);
     let mut seen_reads: HashSet<String> = HashSet::new();
+    let mut read_queue: VecDeque<ThreadReadRequest> = VecDeque::new();
     let mut active_reads: usize = 0;
     let mut list_in_flight = false;
     let mut next_refresh_at = Instant::now();
@@ -181,12 +204,15 @@ async fn run(token: String) -> Result<()> {
     loop {
         while let Ok(list) = threads_rx.try_recv() {
             list_in_flight = false;
-            pending_threads = Some(list);
+            if let Some(list) = list {
+                pending_threads = Some(list);
+            }
         }
         while let Ok(res) = reads_rx.try_recv() {
             active_reads = active_reads.saturating_sub(1);
             pending_reads.push(res);
         }
+        start_queued_reads(&roots, &mut read_queue, &mut active_reads, &reads_tx);
 
         if worker.is_none() && !list_in_flight && Instant::now() >= next_refresh_at {
             list_in_flight = true;
@@ -210,9 +236,16 @@ async fn run(token: String) -> Result<()> {
         let request = SyncRequest {
             version: VERSION,
             instance_id: server.instance_id.clone(),
-            capabilities: ["managed", "steer", "interrupt", "approval", "history", "resume"]
-                .map(String::from)
-                .into(),
+            capabilities: [
+                "managed",
+                "steer",
+                "interrupt",
+                "approval",
+                "history",
+                "resume",
+            ]
+            .map(String::from)
+            .into(),
             // Replaying a finished run must not consume its one-shot actions.
             active_run: worker.as_ref().map(|w| w.run_id.clone()),
             events,
@@ -265,17 +298,14 @@ async fn run(token: String) -> Result<()> {
             spawn_list_threads(roots.clone(), threads_tx.clone());
         }
         for req in response.thread_reads {
-            if active_reads >= 2 {
-                break;
-            }
             if seen_reads.len() > 512 {
                 seen_reads.clear();
             }
             if seen_reads.insert(req.request_id.clone()) {
-                active_reads += 1;
-                spawn_read_thread(roots.clone(), req, reads_tx.clone());
+                read_queue.push_back(req);
             }
         }
+        start_queued_reads(&roots, &mut read_queue, &mut active_reads, &reads_tx);
         if let Some(job) = response.job {
             if worker.is_some() {
                 eprintln!("节点已有活动任务，忽略额外派发");

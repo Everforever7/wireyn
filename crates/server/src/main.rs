@@ -275,7 +275,8 @@ async fn get_device_threads(
     Query(q): Query<threads::DeviceThreadsQuery>,
 ) -> ApiResult<threads::DeviceThreadsResponse> {
     p.require(SCOPE_ACTIVITY)?;
-    let resp = threads::list_with_optional_refresh(&app, id, q).await?;
+    p.require(SCOPE_DEVICES_READ)?;
+    let resp = threads::list_with_optional_refresh(&app, id, q, p).await?;
     Ok(Json(resp))
 }
 
@@ -285,7 +286,8 @@ async fn get_device_thread_detail(
     Path((id, thread_id)): Path<(String, String)>,
 ) -> ApiResult<wireyn_protocol::ExternalThreadDetail> {
     p.require(SCOPE_ACTIVITY)?;
-    let detail = threads::read_thread_on_demand(&app, id, thread_id).await?;
+    p.require(SCOPE_DEVICES_READ)?;
+    let detail = threads::read_thread_on_demand(&app, id, thread_id, p).await?;
     Ok(Json(detail))
 }
 
@@ -296,6 +298,7 @@ async fn post_resume_device_thread(
     Json(body): Json<threads::ResumeThreadRequest>,
 ) -> ApiResult<activity::ActivityDetail> {
     p.require(SCOPE_ACTIVITY)?;
+    p.require(SCOPE_DEVICES_READ)?;
     let detail = app
         .query_raw(move |db| threads::resume_thread(db, &id, &thread_id, body, &p))
         .await?;

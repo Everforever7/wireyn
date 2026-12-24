@@ -12,7 +12,9 @@ CREATE TABLE IF NOT EXISTS tasks (
  thread_id TEXT,
  turn_id TEXT,
  cursor INTEGER NOT NULL DEFAULT 0,
- created INTEGER NOT NULL
+ created INTEGER NOT NULL,
+ workspace TEXT,
+ resume_thread_id TEXT
 );
 CREATE INDEX IF NOT EXISTS queue ON tasks(device_id,state,created);
 
@@ -197,6 +199,7 @@ CREATE TABLE IF NOT EXISTS device_threads (
  PRIMARY KEY(device_id, thread_id)
 );
 CREATE INDEX IF NOT EXISTS device_threads_cwd ON device_threads(device_id, cwd, updated_at DESC);
+CREATE INDEX IF NOT EXISTS device_threads_updated ON device_threads(device_id, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS thread_read_requests (
  request_id TEXT PRIMARY KEY,
@@ -209,3 +212,5 @@ CREATE TABLE IF NOT EXISTS thread_read_requests (
  updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS thread_read_device ON thread_read_requests(device_id, status, created_at);
+CREATE INDEX IF NOT EXISTS thread_read_cache
+ ON thread_read_requests(device_id, thread_id, status, updated_at DESC);

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Pressable,
@@ -30,8 +30,9 @@ export function CodexThreadsScreen({
   const c = theme.colors;
   const { devices, refreshDevices, loadDeviceThreads } = useWireyn();
 
-  const capableDevices = devices.filter(
-    (d) => !d.revoked && d.capabilities.includes("history"),
+  const capableDevices = useMemo(
+    () => devices.filter((d) => !d.revoked && d.capabilities.includes("history")),
+    [devices],
   );
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(
     initialDeviceId ?? capableDevices[0]?.device_id ?? devices[0]?.device_id ?? null,
@@ -42,45 +43,89 @@ export function CodexThreadsScreen({
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const requestSequenceRef = useRef(0);
 
   useEffect(() => {
     void refreshDevices().catch(() => {});
   }, [refreshDevices]);
 
   useEffect(() => {
-    if (!selectedDeviceId && capableDevices.length > 0) {
-      setSelectedDeviceId(capableDevices[0]!.device_id);
-    }
-  }, [capableDevices, selectedDeviceId]);
+    if (devices.length === 0) return;
+    const selected = devices.find((d) => d.device_id === selectedDeviceId);
+    if (selected && !selected.revoked && selected.capabilities.includes("history")) return;
+    const nextDeviceId = capableDevices[0]?.device_id ?? null;
+    if (nextDeviceId === selectedDeviceId) return;
+    setSelectedDeviceId(nextDeviceId);
+    setSelectedCwd(null);
+    setData(null);
+    setError(null);
+  }, [capableDevices, devices, selectedDeviceId]);
 
-  const fetchThreads = async (refresh = false) => {
-    if (!selectedDeviceId) return;
+  const fetchThreads = useCallback(async (refresh = false) => {
+    const deviceId = selectedDeviceId;
+    if (!deviceId) {
+      setData(null);
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
+    const sequence = ++requestSequenceRef.current;
     if (refresh) setRefreshing(true);
     else setLoading(true);
     setError(null);
     try {
-      const resp = await loadDeviceThreads(selectedDeviceId, {
+      const resp = await loadDeviceThreads(deviceId, {
         cwd: selectedCwd ?? undefined,
         q: query.trim() || undefined,
         refresh,
       });
+      if (sequence !== requestSequenceRef.current || resp.device_id !== deviceId) return;
       setData(resp);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "加载项目会话失败");
+      if (sequence === requestSequenceRef.current) {
+        setError(err instanceof Error ? err.message : "加载项目会话失败");
+      }
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (sequence === requestSequenceRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  };
+  }, [loadDeviceThreads, query, selectedCwd, selectedDeviceId]);
 
   useEffect(() => {
-    if (!selectedDeviceId) return;
+    requestSequenceRef.current += 1;
+    if (!selectedDeviceId) {
+      setData(null);
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
+    setLoading(true);
     const timer = setTimeout(() => void fetchThreads(false), 120);
     return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedDeviceId, selectedCwd, query]);
+  }, [fetchThreads, selectedDeviceId]);
 
-  const groups = groupThreadsByProject(data?.threads ?? []);
+  useEffect(
+    () => () => {
+      requestSequenceRef.current += 1;
+    },
+    [],
+  );
+
+  const visibleData = data?.device_id === selectedDeviceId ? data : null;
+
+  useEffect(() => {
+    if (
+      selectedCwd &&
+      visibleData &&
+      !visibleData.workspaces.some((workspace) => workspace.path === selectedCwd)
+    ) {
+      setSelectedCwd(null);
+    }
+  }, [selectedCwd, visibleData]);
+
+  const groups = groupThreadsByProject(visibleData?.threads ?? []);
 
   return (
     <SafeAreaView style={[styles.root, { backgroundColor: c.bg }]} edges={["top", "bottom"]}>
@@ -140,7 +185,7 @@ export function CodexThreadsScreen({
         />
       </View>
 
-      {data && data.workspaces.length > 0 && (
+      {visibleData && visibleData.workspaces.length > 0 && (
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
@@ -162,7 +207,7 @@ export function CodexThreadsScreen({
               全部项目
             </Text>
           </Pressable>
-          {data.workspaces.map((ws) => {
+          {visibleData.workspaces.map((ws) => {
             const active = selectedCwd === ws.path;
             return (
               <Pressable
@@ -189,7 +234,23 @@ export function CodexThreadsScreen({
 
       {error && (
         <View style={[styles.banner, { backgroundColor: c.statusDangerBg }]}>
-          <Text style={[theme.typography.caption, { color: c.statusDanger }]}>{error}</Text>
+          <Text
+            style={[
+              theme.typography.caption,
+              { color: c.statusDanger, flex: 1 },
+            ]}
+          >
+            {error}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="重试加载项目会话"
+            onPress={() => void fetchThreads(Boolean(visibleData))}
+          >
+            <Text style={[theme.typography.captionMedium, { color: c.statusDanger }]}>
+              重试
+            </Text>
+          </Pressable>
         </View>
       )}
 
@@ -205,9 +266,15 @@ export function CodexThreadsScreen({
               暂无支持历史会话浏览的配对设备。
             </Text>
           </View>
-        ) : loading && !data ? (
+        ) : loading && !visibleData ? (
           <View style={styles.empty}>
             <ActivityIndicator color={c.accent} />
+          </View>
+        ) : error && !visibleData ? (
+          <View style={styles.empty}>
+            <Text style={[theme.typography.body, { color: c.textSecondary }]}>
+              加载失败，请重试。
+            </Text>
           </View>
         ) : groups.length === 0 ? (
           <View style={styles.empty}>
@@ -329,6 +396,9 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     paddingHorizontal: 12,
     paddingVertical: 8,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
   },
   content: {
     padding: 16,

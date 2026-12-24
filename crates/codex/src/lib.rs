@@ -691,38 +691,63 @@ pub fn parse_thread_detail(thread: &Value) -> Result<ExternalThreadDetail> {
     })
 }
 
-pub async fn list_threads(roots: &AuthorizedRoots, limit: u32) -> Result<Vec<ExternalThreadSummary>> {
+pub async fn list_threads(
+    roots: &AuthorizedRoots,
+    limit: u32,
+) -> Result<Vec<ExternalThreadSummary>> {
     let (child, mut rpc) = spawn_rpc(roots.primary()).await?;
-    let res = rpc
-        .start(
-            "thread/list",
-            json!({
-                "limit": limit.clamp(1, 200),
+    let target = limit.clamp(1, 200) as usize;
+    let result = async {
+        let mut out: Vec<ExternalThreadSummary> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut params = json!({
+                "limit": target,
                 "sortKey": "updated_at",
                 "sortDirection": "desc",
                 "archived": false,
                 "useStateDbOnly": true
-            }),
-        )
-        .await;
+            });
+            if let Some(cursor) = cursor.as_deref() {
+                params["cursor"] = json!(cursor);
+            }
+            let page = rpc.start("thread/list", params).await?;
+            if let Some(entries) = page["data"].as_array() {
+                for entry in entries {
+                    let Some(cwd_raw) = entry["cwd"].as_str() else {
+                        continue;
+                    };
+                    if !roots.contains(Path::new(cwd_raw)) {
+                        continue;
+                    }
+                    if let Some(summary) = parse_thread_summary(entry) {
+                        out.push(summary);
+                    }
+                }
+            }
+            if out.len() >= target {
+                break;
+            }
+            let Some(next) = page["nextCursor"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                break;
+            };
+            ensure!(
+                cursor.as_deref() != Some(next),
+                "Codex thread/list returned a repeated cursor"
+            );
+            cursor = Some(next.to_owned());
+        }
+        out.truncate(target);
+        Ok(out)
+    }
+    .await;
     drop(rpc);
     drop(child);
-    let result = res?;
-    let mut out = Vec::new();
-    if let Some(entries) = result["data"].as_array() {
-        for entry in entries {
-            let Some(cwd_raw) = entry["cwd"].as_str() else {
-                continue;
-            };
-            if !roots.contains(Path::new(cwd_raw)) {
-                continue;
-            }
-            if let Some(summary) = parse_thread_summary(entry) {
-                out.push(summary);
-            }
-        }
-    }
-    Ok(out)
+    result
 }
 
 pub async fn read_thread(roots: &AuthorizedRoots, thread_id: &str) -> Result<ExternalThreadDetail> {
@@ -739,6 +764,10 @@ pub async fn read_thread(roots: &AuthorizedRoots, thread_id: &str) -> Result<Ext
     drop(child);
     let result = res?;
     let thread = &result["thread"];
+    ensure!(
+        required_id(&thread["id"])? == tid,
+        "Codex returned a different thread"
+    );
     let cwd_raw = thread["cwd"]
         .as_str()
         .context("Codex thread/read missing cwd")?;
@@ -772,6 +801,28 @@ pub async fn run(
     let started = if let Some(ref tid) = job.resume_thread_id {
         let tid = tid.trim();
         ensure!(!tid.is_empty(), "resume_thread_id 不能为空");
+        // A resume request supplies a cwd override. Check the stored cwd before
+        // applying it so stale history cannot redirect work into another project.
+        let current = rpc
+            .start(
+                "thread/read",
+                json!({"threadId": tid, "includeTurns": false}),
+            )
+            .await?;
+        let thread = &current["thread"];
+        ensure!(
+            required_id(&thread["id"])? == tid,
+            "Codex returned a different thread"
+        );
+        let stored = thread["cwd"].as_str().context("missing thread cwd")?;
+        ensure!(
+            tokio::fs::canonicalize(stored).await? == root,
+            "Codex 会话的工作目录已变化，请刷新项目会话"
+        );
+        ensure!(
+            thread["status"]["type"] != "active",
+            "Codex 会话仍在执行，请等待完成后重试"
+        );
         let resumed = rpc
             .start(
                 "thread/resume",
@@ -924,8 +975,8 @@ mod tests {
         std::fs::create_dir_all(&proj_b).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
 
-        let roots = AuthorizedRoots::from_paths(&[proj_a.clone(), proj_a.clone(), proj_b.clone()])
-            .unwrap();
+        let roots =
+            AuthorizedRoots::from_paths(&[proj_a.clone(), proj_a.clone(), proj_b.clone()]).unwrap();
         assert_eq!(roots.workspaces().len(), 2);
         assert!(roots.contains(&proj_a));
         assert!(roots.contains(&proj_a_sub));

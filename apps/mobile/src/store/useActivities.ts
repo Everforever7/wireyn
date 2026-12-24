@@ -10,6 +10,7 @@ export function useActivities(
   isDemo: boolean,
   clientRef: RefObject<WireynClient | null>,
   demoFixturesRef: RefObject<ReturnType<typeof createMockFixtures> | null>,
+  demoActivityDetails: RefObject<Map<string, ActivityDetail>>,
   deleted: RefObject<Set<string>>,
   closing: RefObject<boolean>,
 ) {
@@ -103,6 +104,8 @@ export function useActivities(
   const loadActivityDetail = useCallback(
     async (id: string): Promise<ActivityDetail> => {
       if (isDemo) {
+        const saved = demoActivityDetails.current.get(id);
+        if (saved) return saved;
         const fx = demoFixturesRef.current ?? createMockFixtures();
         const found = fx.activities.activities.find((a) => a.id === id);
         if (id === fx.detail.id) return fx.detail;

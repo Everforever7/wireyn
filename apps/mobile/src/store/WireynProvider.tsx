@@ -15,6 +15,7 @@ import {
   WireynApiError,
   createClient,
   createMockFixtures,
+  mergeByVersion,
   type ActivityAction,
   type ActivityDetail,
   type ActivitySummary,
@@ -162,6 +163,7 @@ function ConnectionProvider({ children, reset, restore }: {
 
   const clientRef = useRef<WireynClient | null>(null);
   const demoFixturesRef = useRef<ReturnType<typeof createMockFixtures> | null>(null);
+  const demoActivityDetails = useRef(new Map<string, ActivityDetail>());
   const sync = useRef(new MessageSync());
   const cleared = useRef(new Map<string, number>());
   const sessionRevision = useRef(0);
@@ -226,7 +228,14 @@ function ConnectionProvider({ children, reset, restore }: {
   const {
     activities, setActivities, refreshActivities, forgetActivities,
     loadActivityDetail, loadTaskEvents, performActivityAction,
-  } = useActivities(isDemo, clientRef, demoFixturesRef, deleted, closing);
+  } = useActivities(
+    isDemo,
+    clientRef,
+    demoFixturesRef,
+    demoActivityDetails,
+    deleted,
+    closing,
+  );
 
   const receive = useCallback((id: string, incoming: Message[]) => {
     if (closing.current || deleted.current.has(id)) return;
@@ -854,8 +863,10 @@ function ConnectionProvider({ children, reset, restore }: {
       threadId: string,
       input: Omit<ResumeThreadRequest, "request_id"> & { request_id?: string },
     ): Promise<ActivityDetail> => {
+      const reqId = input.request_id ?? randomRequestId("resume");
       if (isDemo) {
         const fx = demoFixturesRef.current ?? createMockFixtures();
+        demoFixturesRef.current = fx;
         const summary = fx.deviceThreads.threads.find((t) => t.thread_id === threadId);
         if (summary?.active_warning && !input.force_if_active) {
           throw new WireynApiError(
@@ -864,26 +875,59 @@ function ConnectionProvider({ children, reset, restore }: {
             "该会话可能正在桌面端活跃，请确认后再继续。",
           );
         }
-        return {
+        const nowSec = Math.floor(Date.now() / 1000);
+        const created: ActivityDetail = {
           ...fx.detail,
-          id: randomRequestId("demo-resume"),
+          id: `demo-${reqId}`,
+          session_id: input.session_id ?? "main",
+          source_message_id: null,
           title: input.title ?? summary?.title ?? fx.detail.title,
           goal: input.prompt,
           state: "queued",
           summary: "（演示）已提交续聊任务，等待设备接收",
+          progress: null,
+          device_id: deviceId,
+          device_name: fx.deviceThreads.device_name,
+          device_online: fx.deviceThreads.device_online,
+          task_id: `demo-task-${reqId}`,
+          run_id: `demo-run-${reqId}`,
+          turn_id: null,
+          pending_count: 0,
+          result_version: 0,
+          notify_on_complete: input.notify_on_complete ?? true,
+          is_legacy: false,
+          deleted_at: null,
+          version: 1,
+          created_at: nowSec,
+          updated_at: nowSec,
+          updated_seq: 0,
+          done_criteria: "",
+          constraints: [],
+          auth_scope: {
+            source: "resume_thread",
+            device_id: deviceId,
+          },
+          budget_max_runs: 1,
+          runs_used: 0,
+          artifacts: [],
+          runs: [],
           pending: [],
           available_actions: ["cancel"],
         };
+        demoActivityDetails.current.set(created.id, created);
+        fx.activities.activities = mergeByVersion(fx.activities.activities, [created]);
+        setActivities((prev) => mergeByVersion(prev, [created]));
+        return created;
       }
-      const reqId = input.request_id ?? randomRequestId("resume");
       const detail = await clientRef.current!.resumeDeviceThread(deviceId, threadId, {
         ...input,
         request_id: reqId,
       });
+      setActivities((prev) => mergeByVersion(prev, [detail]));
       await refreshActivities().catch(() => {});
       return detail;
     },
-    [isDemo, refreshActivities],
+    [isDemo, refreshActivities, setActivities],
   );
 
   const requestNotifications = useCallback(async () => {
