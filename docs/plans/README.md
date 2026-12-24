@@ -1,6 +1,6 @@
 # 开发计划
 
-当前阶段为 [Phase 0](00-research.md)。下表是建议顺序，按实际调研结论调整。首个可用版本覆盖 Phase 1 和 Phase 2，详见 [远程 Codex 里程碑](01-remote-codex.md)。
+当前阶段为 [Phase 1](../phase-1.md)。[Phase 0](00-research.md) 的首版协议调研已完成。下表是建议顺序，按实际调研结论调整。首个可用版本覆盖 Phase 1 和 Phase 2，详见 [远程 Codex 里程碑](01-remote-codex.md)。
 
 | 阶段 | 范围 | 完成标准 |
 | --- | --- | --- |

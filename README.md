@@ -1,10 +1,10 @@
 # Wireyn
 
-[文档索引](docs/README.md) · [系统架构](docs/architecture/README.md) · [开发计划](docs/plans/README.md) · [下一步调研](docs/plans/00-research.md)
+[文档索引](docs/README.md) · [系统架构](docs/architecture/README.md) · [开发计划](docs/plans/README.md) · [调研计划](docs/plans/00-research.md)
 
 Wireyn 是可独立部署、持续在线的私人 AI 助理。每个实例服务一位用户。名字的灵感来自《Serial Experiments Lain》中的连线意象，表达同一个助理跨设备陪伴用户的愿景。
 
-当前处于架构设计阶段，以下内容描述设计方向，尚未实现。
+当前处于 Phase 1。受管 Codex 服务、设备节点和 TypeScript 客户端已具备初版实现，尚未联调。[配置与接口](docs/phase-1.md) · [源码调研](docs/research/README.md)。下文描述长期设计。
 
 ## 核心约定
 
