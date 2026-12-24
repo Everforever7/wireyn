@@ -2,10 +2,15 @@
   "name": "wireyn",
   "private": true,
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "apps/*"
   ],
   "scripts": {
-    "typecheck": "tsc -p packages/client --noEmit"
+    "typecheck": "npm run typecheck:client && npm run typecheck:mobile",
+    "typecheck:client": "tsc -p packages/client --noEmit",
+    "typecheck:mobile": "tsc -p apps/mobile --noEmit",
+    "test:client": "node --test packages/client/src/client.test.ts",
+    "test:mobile": "node --test apps/mobile/src/logic/logic.test.ts apps/mobile/src/logic/stability.test.ts"
   },
   "devDependencies": {
     "typescript": "~5.9.3"

@@ -324,19 +324,43 @@ fn find_approval_event_details(
     run_id: &str,
     approval_id: &str,
 ) -> Result<Option<Value>> {
-    let mut stmt =
-        db.prepare("SELECT body FROM events WHERE run_id = ?1 ORDER BY seq DESC LIMIT 200")?;
-    let mut rows = stmt.query([run_id])?;
-    while let Some(row) = rows.next()? {
-        let body: String = row.get(0)?;
-        if let Ok(v) = serde_json::from_str::<Value>(&body)
-            && v["type"] == "approval"
-            && v["approval_id"] == approval_id
-        {
-            return Ok(Some(v["details"].clone()));
-        }
+    let body: Option<String> = db
+        .query_row(
+            "SELECT body FROM events
+             WHERE run_id = ?1
+               AND json_extract(body, '$.type') = 'approval'
+               AND json_extract(body, '$.approval_id') = ?2
+             ORDER BY seq DESC
+             LIMIT 1",
+            params![run_id, approval_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(body) = body else {
+        return Ok(None);
+    };
+    let Ok(event) = serde_json::from_str::<Value>(&body) else {
+        return Ok(None);
+    };
+    Ok(event.get("details").cloned())
+}
+
+fn approval_details_allow_response(details: Option<&Value>) -> bool {
+    let Some(Value::Object(details)) = details else {
+        return false;
+    };
+    let present = |key: &str| {
+        details
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    // Legacy events carried the command directly. Managed nodes wrap it in RPC parameters.
+    match details.get("params") {
+        None => present("command"),
+        Some(Value::Object(params)) => present("method") && !params.is_empty(),
+        _ => false,
     }
-    Ok(None)
 }
 
 fn effective_task_state(
@@ -678,6 +702,14 @@ pub fn get_activity(db: &Connection, id: &str) -> Result<ActivityDetail, ApiErro
         summary_fields.pending_count = pending.len();
         if !pending.is_empty() && summary_fields.state == "running" {
             summary_fields.state = "needs_attention".to_owned();
+        } else if pending.is_empty()
+            && summary_fields.state == "needs_attention"
+            && latest_eff_state == "running"
+        {
+            summary_fields.state = "running".to_owned();
+            if summary_fields.summary == "有待处理审批，请确认操作" {
+                summary_fields.summary = "正在执行".to_owned();
+            }
         }
         if !pending.is_empty() && latest_caps.iter().any(|c| c == "approval") {
             available_actions.push("respond".to_owned());
@@ -861,16 +893,42 @@ pub fn perform_action(
         .last()
         .ok_or_else(|| ApiError::conflict("activity has no associated execution run"))?;
 
+    let prior_cancel: Option<String> = db
+        .query_row(
+            "SELECT activity_id FROM activity_cancellations WHERE request_id=?1",
+            [request_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(previous) = prior_cancel {
+        if previous == activity_id && matches!(action, ActivityAction::Cancel) {
+            return Ok(detail);
+        }
+        return Err(ApiError::conflict(
+            "request_id already used for cancellation",
+        ));
+    }
+
     match action {
         ActivityAction::Respond { approval_id, allow } => {
             principal.require_live(db, SCOPE_APPROVE)?;
-            let valid_for_current = detail
+            let approval = detail
                 .pending
                 .iter()
-                .any(|p| p.approval_id == *approval_id && p.expires_at > now());
-            if !valid_for_current {
+                .find(|p| p.approval_id == *approval_id);
+            let Some(approval) = approval else {
                 return Err(ApiError::conflict(
                     "approval is expired, already resolved, or belongs to a different run",
+                ));
+            };
+            if approval.expires_at <= now() {
+                return Err(ApiError::conflict(
+                    "approval is expired, already resolved, or belongs to a different run",
+                ));
+            }
+            if *allow && !approval_details_allow_response(approval.details.as_ref()) {
+                return Err(ApiError::conflict(
+                    "approval parameters are missing; only rejection is allowed",
                 ));
             }
             store::action(
@@ -920,11 +978,30 @@ pub fn perform_action(
         }
         ActivityAction::Cancel => {
             let tx = db.transaction()?;
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM actions WHERE id=?1 UNION ALL SELECT 1 FROM tasks WHERE request_id=?1)",
+                [request_id], |r| r.get::<_,bool>(0)
+            )? {
+                return Err(ApiError::conflict("request_id already used for another operation"));
+            }
+            tx.execute("INSERT INTO activity_cancellations(request_id,activity_id,task_id) VALUES (?1,?2,?3)",
+                params![request_id,activity_id,last_run.task_id])?;
             let updated = tx.execute(
                 "UPDATE tasks SET state = 'cancelled' WHERE id = ?1 AND state = 'queued'",
                 [&last_run.task_id],
             )?;
             if updated != 1 {
+                let task_state: Option<String> = tx
+                    .query_row(
+                        "SELECT state FROM tasks WHERE id = ?1",
+                        [&last_run.task_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if task_state.as_deref() == Some("cancelled") {
+                    tx.commit()?;
+                    return get_activity(db, activity_id);
+                }
                 return Err(ApiError::conflict(
                     "only queued tasks can be cancelled; use interrupt for running tasks",
                 ));

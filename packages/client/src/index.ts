@@ -304,7 +304,12 @@ export function validateBaseUrl(base: string): string {
   return url.href.replace(/\/$/, "") + "/v" + VERSION;
 }
 
-export function createClient(base: string, token: string) {
+export type CreateClientOptions = {
+  fetch?: typeof fetch;
+};
+
+export function createClient(base: string, token: string, options: CreateClientOptions = {}) {
+  const getFetch = () => options.fetch ?? globalThis.fetch;
   const prefix = validateBaseUrl(base);
   const item = (id: string) => "/tasks/" + encodeURIComponent(id);
   const sessionPath = (id: string) => "/sessions/" + encodeURIComponent(id);
@@ -322,7 +327,7 @@ export function createClient(base: string, token: string) {
       headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(body);
     }
-    const response = await fetch(prefix + path, init);
+    const response = await getFetch()(prefix + path, init);
     if (!response.ok) {
       let code = "http_" + response.status;
       let message = "Wireyn HTTP " + response.status;
@@ -395,7 +400,7 @@ export function createClient(base: string, token: string) {
     messageId: string,
     options?: { signal?: AbortSignal },
   ): AsyncGenerator<StreamEvent, void, unknown> {
-    const response = await fetch(streamMessageUrl(sessionId, messageId), {
+    const response = await getFetch()(streamMessageUrl(sessionId, messageId), {
       method: "GET",
       redirect: "error",
       headers: {

@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 use uuid::Uuid;
@@ -85,7 +85,15 @@ fn default_mode() -> String {
 pub struct UpdateSession {
     pub title: Option<String>,
     pub archived: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub model_preference: Option<Option<String>>,
+}
+
+fn deserialize_nullable_field<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

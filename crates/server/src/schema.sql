@@ -143,6 +143,13 @@ CREATE TABLE IF NOT EXISTS activity_runs (
  PRIMARY KEY(activity_id, step_no)
 );
 
+-- A replay must not cancel a newer follow-up on the same activity.
+CREATE TABLE IF NOT EXISTS activity_cancellations (
+ request_id TEXT PRIMARY KEY,
+ activity_id TEXT NOT NULL REFERENCES activities(id) ON DELETE CASCADE,
+ task_id TEXT NOT NULL REFERENCES tasks(id)
+);
+
 -- Keep P2 executions out of the legacy P1 listing after a cascading delete.
 CREATE TABLE IF NOT EXISTS removed_activity_tasks (
  task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE

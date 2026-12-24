@@ -718,6 +718,8 @@ async fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
+mod mobile_stability_tests;
+#[cfg(test)]
 mod p2_tests;
 #[cfg(test)]
 mod tests;

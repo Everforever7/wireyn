@@ -1,0 +1,30 @@
+{
+  "expo": {
+    "name": "Wireyn",
+    "slug": "wireyn",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "scheme": "wireyn",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "app.wireyn.mobile"
+    },
+    "android": {
+      "package": "app.wireyn.mobile",
+      "softwareKeyboardLayoutMode": "resize",
+      "edgeToEdgeEnabled": true
+    },
+    "plugins": [
+      "expo-secure-store",
+      [
+        "expo-notifications",
+        {
+          "defaultChannel": "wireyn-activity"
+        }
+      ],
+      "expo-status-bar"
+    ]
+  }
+}
