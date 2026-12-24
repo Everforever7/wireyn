@@ -21,6 +21,8 @@
 
 ## Desktop 的边界
 
+后续见[共享 daemon、官方远控与审批冲突](codex-remote.md)。
+
 同一个服务可支持符合条件的客户端重新加入。另起 stdio 子进程只能证明 Wireyn 连接了自己启动的服务。即使两边看到同一份历史，也不能证明两边共享运行对象、实时事件和审批权。
 
 源码有 [实验性 remoteControl 接口](https://github.com/openai/codex/blob/c38deaad741577294d6fc4769532ec6c3d07dc79/codex-rs/app-server-protocol/src/protocol/common.rs#L1335-L1377) 和 [配对、撤销处理](https://github.com/openai/codex/blob/c38deaad741577294d6fc4769532ec6c3d07dc79/codex-rs/app-server/src/request_processors/remote_control_processor.rs#L118-L169)。尚未证实目标 Desktop 版本向独立第三方提供受支持的接入路径。若以后取得该路径，按订阅、追加消息、审批、中断分别开放。当前对归属未知的线程只展示可读取记录，明确标注实时状态未知。
