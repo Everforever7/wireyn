@@ -8,6 +8,27 @@ pub const ONLINE: i64 = 20;
 pub fn init(db: &Connection) -> Result<()> {
     auth::init(db)?;
     db.execute_batch(include_str!("schema.sql"))?;
+    // Safe additive migrations for existing P1/P2 task databases.
+    let mut has_workspace = false;
+    let mut has_resume = false;
+    {
+        let mut stmt = db.prepare("PRAGMA table_info(tasks)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let col: String = row.get(1)?;
+            if col == "workspace" {
+                has_workspace = true;
+            } else if col == "resume_thread_id" {
+                has_resume = true;
+            }
+        }
+    }
+    if !has_workspace {
+        db.execute("ALTER TABLE tasks ADD COLUMN workspace TEXT", [])?;
+    }
+    if !has_resume {
+        db.execute("ALTER TABLE tasks ADD COLUMN resume_thread_id TEXT", [])?;
+    }
     Ok(())
 }
 
@@ -51,6 +72,17 @@ fn id() -> String {
 }
 
 pub fn submit(db: &Connection, request: &str, device: &str, prompt: &str) -> Result<String> {
+    submit_with_options(db, request, device, prompt, None, None)
+}
+
+pub fn submit_with_options(
+    db: &Connection,
+    request: &str,
+    device: &str,
+    prompt: &str,
+    workspace: Option<&str>,
+    resume_thread_id: Option<&str>,
+) -> Result<String> {
     ensure!(
         !request.trim().is_empty()
             && request.len() <= 128
@@ -59,27 +91,34 @@ pub fn submit(db: &Connection, request: &str, device: &str, prompt: &str) -> Res
     );
     let existing = db
         .query_row(
-            "SELECT id,device_id,prompt FROM tasks WHERE request_id=?",
+            "SELECT id,device_id,prompt,workspace,resume_thread_id FROM tasks WHERE request_id=?",
             [request],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()?;
-    if let Some((task, d, p)) = existing {
-        ensure!(d == device && p == prompt);
+    if let Some((task, d, p, w, rt)) = existing {
+        ensure!(
+            d == device
+                && p == prompt
+                && w.as_deref() == workspace
+                && rt.as_deref() == resume_thread_id
+        );
         return Ok(task);
     }
     let task = id();
     ensure!(
         db.execute(
-            "INSERT INTO tasks(id,request_id,device_id,run_id,prompt,created)
- SELECT ?1,?2,id,?3,?4,?5 FROM devices WHERE id=?6 AND revoked=0",
-            params![task, request, id(), prompt, now(), device]
+            "INSERT INTO tasks(id,request_id,device_id,run_id,prompt,created,workspace,resume_thread_id)
+ SELECT ?1,?2,id,?3,?4,?5,?7,?8 FROM devices WHERE id=?6 AND revoked=0",
+            params![task, request, id(), prompt, now(), device, workspace, resume_thread_id]
         )? == 1
     );
     Ok(task)
@@ -237,12 +276,105 @@ pub fn sync(db: &mut Connection, device: &str, req: SyncRequest) -> Result<SyncR
             ]
         )? == 1
     );
+    let now_ts = now();
     let mut reply = SyncResponse {
         ack: 0,
         job: None,
         actions: vec![],
         revoked: false,
+        refresh_threads: false,
+        thread_reads: vec![],
     };
+    if !req.workspaces.is_empty() {
+        tx.execute("DELETE FROM device_workspaces WHERE device_id = ?1", [device])?;
+        for ws in req.workspaces.iter().take(64) {
+            if !ws.path.trim().is_empty() {
+                tx.execute(
+                    "INSERT OR REPLACE INTO device_workspaces(device_id, path, name) VALUES (?1, ?2, ?3)",
+                    params![device, ws.path.trim(), ws.name.trim()],
+                )?;
+            }
+        }
+    }
+    if let Some(threads) = req.threads.as_ref() {
+        tx.execute("DELETE FROM device_threads WHERE device_id = ?1", [device])?;
+        for th in threads.iter().take(200) {
+            tx.execute(
+                "INSERT OR REPLACE INTO device_threads (
+                    device_id, thread_id, title, preview, cwd, updated_at, created_at,
+                    originator, model, git_branch, status, active_warning, synced_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    device,
+                    th.thread_id,
+                    th.title,
+                    th.preview,
+                    th.cwd,
+                    th.updated_at,
+                    th.created_at,
+                    th.originator,
+                    th.model,
+                    th.git_branch,
+                    th.status,
+                    i64::from(th.active_warning),
+                    now_ts
+                ],
+            )?;
+        }
+        set_meta(&tx, &format!("threads_synced_at:{device}"), &now_ts.to_string())?;
+        set_meta(&tx, &format!("refresh_threads:{device}"), "0")?;
+    }
+    for res in &req.thread_reads {
+        let (status, detail_json, error) = if let Some(detail) = &res.detail {
+            ("completed", Some(serde_json::to_string(detail)?), None)
+        } else {
+            (
+                "failed",
+                None,
+                Some(
+                    res.error
+                        .as_deref()
+                        .unwrap_or("failed to read thread")
+                        .to_owned(),
+                ),
+            )
+        };
+        tx.execute(
+            "UPDATE thread_read_requests
+             SET status = ?3, detail_json = ?4, error = ?5, updated_at = ?6
+             WHERE request_id = ?1 AND device_id = ?2",
+            params![res.request_id, device, status, detail_json, error, now_ts],
+        )?;
+    }
+    let refresh_key = format!("refresh_threads:{device}");
+    if get_meta(&tx, &refresh_key)?.as_deref() == Some("1") {
+        set_meta(&tx, &refresh_key, "0")?;
+        reply.refresh_threads = true;
+    }
+    if req.capabilities.iter().any(|c| c == "history") {
+        let mut stmt = tx.prepare(
+            "SELECT request_id, thread_id FROM thread_read_requests
+             WHERE device_id = ?1 AND status = 'pending' AND created_at >= ?2
+             ORDER BY created_at ASC LIMIT 4",
+        )?;
+        let mut rows = stmt.query(params![device, now_ts - 30])?;
+        let mut pending_reads = Vec::new();
+        while let Some(row) = rows.next()? {
+            pending_reads.push(ThreadReadRequest {
+                request_id: row.get(0)?,
+                thread_id: row.get(1)?,
+            });
+        }
+        drop(rows);
+        drop(stmt);
+        for read_req in &pending_reads {
+            tx.execute(
+                "UPDATE thread_read_requests SET status = 'dispatched', updated_at = ?2 WHERE request_id = ?1",
+                params![read_req.request_id, now_ts],
+            )?;
+        }
+        reply.thread_reads = pending_reads;
+    }
     for env in &req.events {
         ensure!(env.run_id == req.events[0].run_id);
         reply.ack = record(&tx, device, env)?;
@@ -283,13 +415,15 @@ pub fn sync(db: &mut Connection, device: &str, req: SyncRequest) -> Result<SyncR
             .query_row(
                 "UPDATE tasks SET state='dispatched',instance=?1
  WHERE id=(SELECT id FROM tasks WHERE device_id=?2 AND state='queued' ORDER BY rowid LIMIT 1)
- RETURNING id,run_id,prompt",
+ RETURNING id,run_id,prompt,workspace,resume_thread_id",
                 params![instance, device],
                 |r| {
                     Ok(Job {
                         task_id: r.get(0)?,
                         run_id: r.get(1)?,
                         prompt: r.get(2)?,
+                        workspace: r.get(3)?,
+                        resume_thread_id: r.get(4)?,
                     })
                 },
             )

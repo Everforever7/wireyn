@@ -14,12 +14,16 @@ import { OnboardingScreen } from "./src/screens/OnboardingScreen.tsx";
 import { ChatScreen } from "./src/screens/ChatScreen.tsx";
 import { ActivitiesScreen } from "./src/screens/ActivitiesScreen.tsx";
 import { ActivityDetailScreen } from "./src/screens/ActivityDetailScreen.tsx";
+import { CodexThreadsScreen } from "./src/screens/CodexThreadsScreen.tsx";
+import { CodexThreadDetailScreen } from "./src/screens/CodexThreadDetailScreen.tsx";
 import { SettingsScreen } from "./src/screens/SettingsScreen.tsx";
 
 type Route =
   | { name: "chat" }
   | { name: "activities"; sessionId?: string }
   | { name: "activityDetail"; activityId: string }
+  | { name: "codexThreads"; deviceId?: string }
+  | { name: "codexThreadDetail"; deviceId: string; threadId: string }
   | { name: "settings" };
 
 function RootNavigator() {
@@ -143,6 +147,7 @@ function RootNavigator() {
           onOpenActivityDetail={(activityId) =>
             push({ name: "activityDetail", activityId })
           }
+          onOpenCodexThreads={() => push({ name: "codexThreads" })}
           onOpenSettings={() => push({ name: "settings" })}
         />
       )}
@@ -158,7 +163,31 @@ function RootNavigator() {
       {current.name === "activityDetail" && (
         <ActivityDetailScreen key={current.activityId} activityId={current.activityId} onBack={pop} />
       )}
-      {current.name === "settings" && <SettingsScreen onBack={pop} />}
+      {current.name === "codexThreads" && (
+        <CodexThreadsScreen
+          initialDeviceId={current.deviceId}
+          onBack={pop}
+          onSelectThread={(deviceId, threadId) =>
+            push({ name: "codexThreadDetail", deviceId, threadId })
+          }
+        />
+      )}
+      {current.name === "codexThreadDetail" && (
+        <CodexThreadDetailScreen
+          deviceId={current.deviceId}
+          threadId={current.threadId}
+          onBack={pop}
+          onResumedActivity={(activityId) =>
+            push({ name: "activityDetail", activityId })
+          }
+        />
+      )}
+      {current.name === "settings" && (
+        <SettingsScreen
+          onBack={pop}
+          onOpenDeviceThreads={(deviceId) => push({ name: "codexThreads", deviceId })}
+        />
+      )}
     </>
   );
 }

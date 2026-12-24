@@ -21,12 +21,14 @@ import { StatusPill } from "../components/StatusBadge.tsx";
 type Props = {
   onOpenActivities: (sessionId?: string) => void;
   onOpenActivityDetail: (activityId: string) => void;
+  onOpenCodexThreads: () => void;
   onOpenSettings: () => void;
 };
 
 export function ChatScreen({
   onOpenActivities,
   onOpenActivityDetail,
+  onOpenCodexThreads,
   onOpenSettings,
 }: Props) {
   const { theme } = useTheme();
@@ -430,6 +432,7 @@ export function ChatScreen({
         visible={drawerOpen}
         onClose={() => setDrawerOpen(false)}
         onOpenActivities={() => onOpenActivities(isTemporary ? activeSessionId : undefined)}
+        onOpenCodexThreads={onOpenCodexThreads}
         onOpenSettings={onOpenSettings}
         onNewNormal={() => void createSession("normal").catch(() => Alert.alert("创建会话失败"))}
         onNewTemporary={() => void createSession("temporary").catch(() => Alert.alert("创建临时会话失败"))}

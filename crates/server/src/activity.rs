@@ -117,6 +117,8 @@ pub struct CreateActivityInput {
     pub auth_scope: Value,
     pub device_id: String,
     pub prompt: String,
+    pub workspace: Option<String>,
+    pub resume_thread_id: Option<String>,
     pub budget_max_runs: i64,
     pub notify_on_complete: bool,
 }
@@ -157,6 +159,26 @@ pub fn create_activity(
     db: &mut Connection,
     input: CreateActivityInput,
 ) -> Result<ActivityDetail, ApiError> {
+    let activity_id = Uuid::new_v4().to_string();
+    let request_id = format!("activity:{activity_id}:step:1");
+    create_activity_inner(db, activity_id, &request_id, input)
+}
+
+pub fn create_activity_with_request(
+    db: &mut Connection,
+    request_id: &str,
+    input: CreateActivityInput,
+) -> Result<ActivityDetail, ApiError> {
+    let activity_id = Uuid::new_v4().to_string();
+    create_activity_inner(db, activity_id, request_id, input)
+}
+
+fn create_activity_inner(
+    db: &mut Connection,
+    activity_id: String,
+    request_id: &str,
+    input: CreateActivityInput,
+) -> Result<ActivityDetail, ApiError> {
     let title = input.title.trim();
     let goal = input.goal.trim();
     let prompt = input.prompt.trim();
@@ -166,7 +188,6 @@ pub fn create_activity(
         ));
     }
     let now_ts = now();
-    let activity_id = Uuid::new_v4().to_string();
     let tx = db.transaction()?;
     let session_mode: Option<String> = tx
         .query_row(
@@ -200,9 +221,15 @@ pub fn create_activity(
         return Err(ApiError::conflict("device outside activity authorization"));
     }
     let task_prompt = worker_prompt(prompt, &input.constraints, None);
-    let request_id = format!("activity:{activity_id}:step:1");
-    let task_id = store::submit(&tx, &request_id, &input.device_id, &task_prompt)
-        .map_err(|e| ApiError::conflict(e.to_string()))?;
+    let task_id = store::submit_with_options(
+        &tx,
+        request_id,
+        &input.device_id,
+        &task_prompt,
+        input.workspace.as_deref(),
+        input.resume_thread_id.as_deref(),
+    )
+    .map_err(|e| ApiError::conflict(e.to_string()))?;
     let run_id: String =
         tx.query_row("SELECT run_id FROM tasks WHERE id = ?1", [&task_id], |r| {
             r.get(0)

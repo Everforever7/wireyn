@@ -5,6 +5,7 @@ mod error;
 mod llm;
 mod reconciler;
 mod store;
+mod threads;
 
 use std::{
     env,
@@ -43,6 +44,7 @@ pub(crate) struct App {
     pub llm: Arc<dyn LlmBackend>,
     pub hub: chat::GenerationHub,
     pub notify: Arc<Notify>,
+    pub thread_notify: Arc<Notify>,
 }
 
 impl App {
@@ -136,6 +138,7 @@ async fn sync(
     Json(req): Json<SyncRequest>,
 ) -> ApiResult<SyncResponse> {
     let token = bearer(&h)?;
+    let has_thread_update = req.threads.is_some() || !req.thread_reads.is_empty();
     let reply = app
         .query_raw(move |db| {
             auth::authenticate(db, &token)?
@@ -146,6 +149,9 @@ async fn sync(
         .await?;
     let resp = reply.ok_or_else(|| ApiError::unauthorized("invalid or revoked node token"))?;
     app.notify.notify_one();
+    if has_thread_update {
+        app.thread_notify.notify_waiters();
+    }
     Ok(Json(resp))
 }
 
@@ -242,15 +248,59 @@ fn list(db: &Connection, sql: &str, args: impl rusqlite::Params) -> anyhow::Resu
 async fn devices(State(app): State<App>, Extension(p): Extension<Principal>) -> ApiResult<Value> {
     p.require(SCOPE_DEVICES_READ)?;
     app.query(|db| {
-        Ok(list(
+        let mut items = list(
             db,
             "SELECT json_object('device_id',id,'name',name,'last_seen',last_seen,
  'revoked',json(iif(revoked,'true','false')),'online',json(iif(revoked=0 AND last_seen>=?,'true','false')),
  'capabilities',json(capabilities)) FROM devices ORDER BY rowid DESC",
             [now() - store::ONLINE],
-        )?)
+        )?;
+        if let Some(arr) = items.as_array_mut() {
+            for dev in arr {
+                if let Some(id) = dev["device_id"].as_str().map(str::to_owned) {
+                    let ws = threads::load_device_workspaces(db, &id)?;
+                    dev["workspaces"] = serde_json::to_value(ws).map_err(ApiError::internal)?;
+                }
+            }
+        }
+        Ok(items)
     })
     .await
+}
+
+async fn get_device_threads(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    Query(q): Query<threads::DeviceThreadsQuery>,
+) -> ApiResult<threads::DeviceThreadsResponse> {
+    p.require(SCOPE_ACTIVITY)?;
+    let resp = threads::list_with_optional_refresh(&app, id, q).await?;
+    Ok(Json(resp))
+}
+
+async fn get_device_thread_detail(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Path((id, thread_id)): Path<(String, String)>,
+) -> ApiResult<wireyn_protocol::ExternalThreadDetail> {
+    p.require(SCOPE_ACTIVITY)?;
+    let detail = threads::read_thread_on_demand(&app, id, thread_id).await?;
+    Ok(Json(detail))
+}
+
+async fn post_resume_device_thread(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Path((id, thread_id)): Path<(String, String)>,
+    Json(body): Json<threads::ResumeThreadRequest>,
+) -> ApiResult<activity::ActivityDetail> {
+    p.require(SCOPE_ACTIVITY)?;
+    let detail = app
+        .query_raw(move |db| threads::resume_thread(db, &id, &thread_id, body, &p))
+        .await?;
+    app.notify.notify_one();
+    Ok(Json(detail))
 }
 
 const TASKS: &str = "SELECT json_object('task_id',t.id,'run_id',run_id,'device_id',device_id,
@@ -619,6 +669,15 @@ pub(crate) fn build_router(app: App) -> Router {
         .route("/v1/pairing", post(issue))
         .route("/v1/devices", get(devices))
         .route("/v1/devices/{id}", delete(revoke))
+        .route("/v1/devices/{id}/threads", get(get_device_threads))
+        .route(
+            "/v1/devices/{id}/threads/{thread_id}",
+            get(get_device_thread_detail),
+        )
+        .route(
+            "/v1/devices/{id}/threads/{thread_id}/resume",
+            post(post_resume_device_thread),
+        )
         .route("/v1/tasks", get(tasks).post(submit))
         .route("/v1/tasks/{id}", get(detail).delete(cancel))
         .route("/v1/tasks/{id}/actions", post(control))
@@ -710,6 +769,7 @@ async fn main() -> anyhow::Result<()> {
         llm,
         hub: chat::GenerationHub::new(),
         notify,
+        thread_notify: Arc::new(Notify::new()),
     };
     let router = build_router(app);
     eprintln!("Wireyn listening on {}", listener.local_addr()?);

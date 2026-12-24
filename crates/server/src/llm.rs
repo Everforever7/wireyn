@@ -664,10 +664,42 @@ pub fn assistant_tools() -> Vec<Value> {
                         "done_criteria": { "type": "string", "description": "Evidence needed to consider the goal complete" },
                         "constraints": { "type": "array", "items": { "type": "string" } },
                         "device_id": { "type": "string", "description": "Target paired device ID if known or specified" },
+                        "workspace": { "type": "string", "description": "Authorized project directory path on the device, if specified" },
+                        "resume_thread_id": { "type": "string", "description": "Existing idle Codex thread ID to resume instead of starting a new thread" },
                         "prompt": { "type": "string", "description": "Actionable first-step prompt for the device worker" },
                         "notify_on_complete": { "type": "boolean", "description": "Report back to this session when finished" }
                     },
                     "required": ["title", "goal", "prompt"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "list_codex_threads",
+                "description": "List existing Codex project sessions synced from paired devices within authorized directories.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "device_id": { "type": "string" },
+                        "cwd": { "type": "string" },
+                        "q": { "type": "string" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_codex_thread",
+                "description": "Read cached transcript detail for a Codex thread when previously synced/fetched. If not cached, inform the user to open it in Project Sessions.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "device_id": { "type": "string" },
+                        "thread_id": { "type": "string" }
+                    },
+                    "required": ["device_id", "thread_id"]
                 }
             }
         }),

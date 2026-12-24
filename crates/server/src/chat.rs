@@ -896,7 +896,9 @@ struct Access {
 impl Access {
     fn allows(self, name: &str) -> bool {
         match name {
-            "delegate_activity" => self.activities && self.devices,
+            "delegate_activity" | "list_codex_threads" | "read_codex_thread" => {
+                self.activities && self.devices
+            }
             "list_activities" | "control_activity" => self.activities,
             _ => false,
         }
@@ -1076,6 +1078,40 @@ fn execute_tool_call(
                     "Original user request (respect all constraints):\n{original}\n\nProposed first step (subject to the request above):\n{step}"
                 )
             };
+            let workspace = args["workspace"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let resume_thread_id = args["resume_thread_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(ref tid) = resume_thread_id {
+                match crate::threads::get_thread_summary(conn, &device_id, tid) {
+                    Ok(summary) => {
+                        if summary.active_warning {
+                            return (
+                                json!({
+                                    "error": "thread_possibly_active",
+                                    "message": "该 Codex 会话可能正在桌面端活跃，请先告知用户并请用户到「项目会话」页面手动确认后再继续。"
+                                })
+                                .to_string(),
+                                None,
+                                false,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        return (
+                            json!({ "error": format!("{err:?}") }).to_string(),
+                            None,
+                            false,
+                        );
+                    }
+                }
+            }
             let input = CreateActivityInput {
                 session_id: sid,
                 source_message_id: Some(mid),
@@ -1086,6 +1122,8 @@ fn execute_tool_call(
                 auth_scope: json!({ "source": "chat_tool", "client_id": client_id, "stop_auto_advance": false }),
                 device_id,
                 prompt,
+                workspace,
+                resume_thread_id,
                 budget_max_runs: activity_budget(),
                 notify_on_complete: args["notify_on_complete"].as_bool().unwrap_or(false),
             };
@@ -1111,6 +1149,55 @@ fn execute_tool_call(
                     None,
                     false,
                 ),
+            }
+        }
+        "list_codex_threads" => {
+            let requested_device = args["device_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let device_id = match resolve_target_device(conn, requested_device) {
+                Ok(id) => id,
+                Err(err_json) => return (err_json.to_string(), None, false),
+            };
+            let cwd = args["cwd"].as_str();
+            let q = args["q"].as_str();
+            match crate::threads::load_device_threads(conn, &device_id, cwd, q) {
+                Ok(resp) => (serde_json::to_string(&resp).unwrap_or_default(), None, false),
+                Err(err) => (json!({ "error": format!("{err:?}") }).to_string(), None, false),
+            }
+        }
+        "read_codex_thread" => {
+            let Some(dev_id) = args["device_id"].as_str().filter(|s| !s.trim().is_empty()) else {
+                return (
+                    json!({ "error": "missing device_id" }).to_string(),
+                    None,
+                    false,
+                );
+            };
+            let Some(tid) = args["thread_id"].as_str().filter(|s| !s.trim().is_empty()) else {
+                return (
+                    json!({ "error": "missing thread_id" }).to_string(),
+                    None,
+                    false,
+                );
+            };
+            match crate::threads::get_cached_thread_detail(conn, dev_id, tid, 3600) {
+                Ok(Some(detail)) => (
+                    serde_json::to_string(&detail).unwrap_or_default(),
+                    None,
+                    false,
+                ),
+                Ok(None) => (
+                    json!({
+                        "error": "not_cached",
+                        "message": "该会话详情尚未同步到服务端缓存，请提示用户在「项目会话」页面打开查看。"
+                    })
+                    .to_string(),
+                    None,
+                    false,
+                ),
+                Err(err) => (json!({ "error": format!("{err:?}") }).to_string(), None, false),
             }
         }
         "list_activities" => {

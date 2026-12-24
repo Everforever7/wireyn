@@ -19,6 +19,7 @@ pub enum ApiError {
         details: Option<Value>,
     },
     ServiceUnavailable(&'static str, String),
+    GatewayTimeout(&'static str, String),
     Internal(anyhow::Error),
 }
 
@@ -54,6 +55,14 @@ impl ApiError {
 
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::Conflict("conflict", message.into())
+    }
+
+    pub fn conflict_code(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Conflict(code, message.into())
+    }
+
+    pub fn gateway_timeout(code: &'static str, message: impl Into<String>) -> Self {
+        Self::GatewayTimeout(code, message.into())
     }
 
     pub fn model_unavailable(requested: &str, available: Vec<String>) -> Self {
@@ -92,6 +101,7 @@ impl IntoResponse for ApiError {
             Self::ServiceUnavailable(code, msg) => {
                 (StatusCode::SERVICE_UNAVAILABLE, code, msg, None)
             }
+            Self::GatewayTimeout(code, msg) => (StatusCode::GATEWAY_TIMEOUT, code, msg, None),
             Self::Internal(err) => {
                 eprintln!("server internal error: {err:#}");
                 (
@@ -126,6 +136,7 @@ impl std::fmt::Display for ApiError {
             Self::Conflict(code, msg) => write!(f, "{code}: {msg}"),
             Self::Unprocessable { code, message, .. } => write!(f, "{code}: {message}"),
             Self::ServiceUnavailable(code, msg) => write!(f, "{code}: {msg}"),
+            Self::GatewayTimeout(code, msg) => write!(f, "{code}: {msg}"),
             Self::Internal(err) => write!(f, "internal_error: {err}"),
         }
     }

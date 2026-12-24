@@ -172,3 +172,40 @@ CREATE TABLE IF NOT EXISTS reports (
  delivered_at INTEGER,
  PRIMARY KEY(activity_id, result_version)
 );
+
+CREATE TABLE IF NOT EXISTS device_workspaces (
+ device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+ path TEXT NOT NULL,
+ name TEXT NOT NULL,
+ PRIMARY KEY(device_id, path)
+);
+
+CREATE TABLE IF NOT EXISTS device_threads (
+ device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+ thread_id TEXT NOT NULL,
+ title TEXT NOT NULL,
+ preview TEXT NOT NULL,
+ cwd TEXT NOT NULL,
+ updated_at INTEGER NOT NULL,
+ created_at INTEGER NOT NULL,
+ originator TEXT NOT NULL DEFAULT '',
+ model TEXT,
+ git_branch TEXT,
+ status TEXT NOT NULL,
+ active_warning INTEGER NOT NULL DEFAULT 0,
+ synced_at INTEGER NOT NULL,
+ PRIMARY KEY(device_id, thread_id)
+);
+CREATE INDEX IF NOT EXISTS device_threads_cwd ON device_threads(device_id, cwd, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS thread_read_requests (
+ request_id TEXT PRIMARY KEY,
+ device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+ thread_id TEXT NOT NULL,
+ status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','dispatched','completed','failed')),
+ detail_json TEXT,
+ error TEXT,
+ created_at INTEGER NOT NULL,
+ updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS thread_read_device ON thread_read_requests(device_id, status, created_at);

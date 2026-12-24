@@ -2,10 +2,66 @@ export const VERSION = 1;
 
 // ---------- P1 types (preserved unchanged) ----------
 
+export type WorkspaceInfo = {
+  path: string;
+  name: string;
+};
+
+export type ExternalThreadSummary = {
+  thread_id: string;
+  title: string;
+  preview: string;
+  cwd: string;
+  updated_at: number;
+  created_at: number;
+  originator: string;
+  model: string | null;
+  git_branch: string | null;
+  status: string;
+  active_warning: boolean;
+};
+
+export type ExternalThreadItem = {
+  role: string;
+  text: string;
+};
+
+export type ExternalThreadTurn = {
+  turn_id: string;
+  status: string;
+  items: ExternalThreadItem[];
+};
+
+export type ExternalThreadDetail = {
+  summary: ExternalThreadSummary;
+  turns: ExternalThreadTurn[];
+  truncated: boolean;
+};
+
+export type DeviceThreadsResponse = {
+  device_id: string;
+  device_name: string;
+  device_online: boolean;
+  capabilities: string[];
+  workspaces: WorkspaceInfo[];
+  threads: ExternalThreadSummary[];
+  synced_at: number | null;
+};
+
+export type ResumeThreadRequest = {
+  request_id: string;
+  prompt: string;
+  session_id?: string;
+  title?: string;
+  force_if_active?: boolean;
+  notify_on_complete?: boolean;
+};
+
 export type Device = {
   device_id: string;
   name: string;
   capabilities: string[];
+  workspaces?: WorkspaceInfo[];
   online: boolean;
   last_seen: number;
   revoked: boolean;
@@ -609,6 +665,32 @@ export function createClient(base: string, token: string, options: CreateClientO
         request_id,
         action,
       }),
+
+    // Codex multi-root history browsing & idle session resume
+    deviceThreads: (
+      deviceId: string,
+      params?: { cwd?: string; q?: string; refresh?: boolean },
+    ) =>
+      request<DeviceThreadsResponse>(
+        "/devices/" + encodeURIComponent(deviceId) + "/threads" + qs(params ?? {}),
+      ),
+    deviceThreadDetail: (deviceId: string, threadId: string) =>
+      request<ExternalThreadDetail>(
+        "/devices/" +
+          encodeURIComponent(deviceId) +
+          "/threads/" +
+          encodeURIComponent(threadId),
+      ),
+    resumeDeviceThread: (deviceId: string, threadId: string, input: ResumeThreadRequest) =>
+      request<ActivityDetail>(
+        "/devices/" +
+          encodeURIComponent(deviceId) +
+          "/threads/" +
+          encodeURIComponent(threadId) +
+          "/resume",
+        "POST",
+        input,
+      ),
   };
 }
 

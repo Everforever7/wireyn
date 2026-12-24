@@ -2,6 +2,7 @@ import type {
   ActivityState,
   ActivitySummary,
   ClientScope,
+  ExternalThreadSummary,
   PendingApproval,
   Session,
 } from "@wireyn/client";
@@ -236,6 +237,36 @@ export function formatRelativeTime(
   if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
   if (diff < 86_400) return `${Math.floor(diff / 3600)} 小时前`;
   return `${Math.floor(diff / 86_400)} 天前`;
+}
+
+export type ProjectThreadGroup = {
+  cwd: string;
+  name: string;
+  items: ExternalThreadSummary[];
+};
+
+export function groupThreadsByProject(
+  threads: ExternalThreadSummary[],
+): ProjectThreadGroup[] {
+  const byCwd = new Map<string, ExternalThreadSummary[]>();
+  for (const th of threads) {
+    const existing = byCwd.get(th.cwd);
+    if (existing) existing.push(th);
+    else byCwd.set(th.cwd, [th]);
+  }
+  const groups: ProjectThreadGroup[] = [];
+  for (const [cwd, items] of byCwd.entries()) {
+    items.sort((a, b) => b.updated_at - a.updated_at);
+    const parts = cwd.split(/[\\/]/).filter(Boolean);
+    const name = parts[parts.length - 1] ?? cwd;
+    groups.push({ cwd, name, items });
+  }
+  groups.sort((a, b) => {
+    const aMax = a.items[0]?.updated_at ?? 0;
+    const bMax = b.items[0]?.updated_at ?? 0;
+    return bMax - aMax;
+  });
+  return groups;
 }
 
 export function randomRequestId(prefix = "req"): string {

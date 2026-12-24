@@ -16,9 +16,10 @@ import { ModelPickerModal } from "../components/ModelPickerModal.tsx";
 
 type Props = {
   onBack: () => void;
+  onOpenDeviceThreads: (deviceId: string) => void;
 };
 
-export function SettingsScreen({ onBack }: Props) {
+export function SettingsScreen({ onBack, onOpenDeviceThreads }: Props) {
   const { theme, mode, setMode } = useTheme();
   const c = theme.colors;
   const {
@@ -247,16 +248,24 @@ export function SettingsScreen({ onBack }: Props) {
               暂无已配对的电脑节点。
             </Text>
           ) : (
-            devices.map((d) => (
+            devices.map((d) => {
+              const canBrowseThreads =
+                !d.revoked && d.capabilities.includes("history") && hasScope("activity");
+              return (
               <View key={d.device_id} style={[styles.deviceRow, { borderTopColor: c.border }]}>
-                <View style={{ flex: 1 }}>
+                <Pressable
+                  disabled={!canBrowseThreads}
+                  onPress={() => onOpenDeviceThreads(d.device_id)}
+                  style={{ flex: 1 }}
+                >
                   <Text style={[theme.typography.bodyMedium, { color: c.text }]}>
                     {d.name} · {d.revoked ? "已撤销" : d.online ? "在线" : "离线"}
                   </Text>
                   <Text style={[theme.typography.micro, { color: c.textMuted, marginTop: 2 }]}>
                     能力：{d.capabilities.join(", ") || "未上报"}
+                    {canBrowseThreads ? " · 点击浏览项目会话" : ""}
                   </Text>
-                </View>
+                </Pressable>
                 {canManageDevices && !d.revoked && (
                   <Pressable
                     disabled={revokingDeviceId === d.device_id}
@@ -268,7 +277,8 @@ export function SettingsScreen({ onBack }: Props) {
                   </Pressable>
                 )}
               </View>
-            ))
+              );
+            })
           )}
           {canManageDevices && (
             <View style={{ marginTop: 12 }}>

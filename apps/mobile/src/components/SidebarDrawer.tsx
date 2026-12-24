@@ -19,6 +19,7 @@ type Props = {
   visible: boolean;
   onClose: () => void;
   onOpenActivities: () => void;
+  onOpenCodexThreads: () => void;
   onOpenSettings: () => void;
   onNewNormal: () => void;
   onNewTemporary: () => void;
@@ -28,6 +29,7 @@ export function SidebarDrawer({
   visible,
   onClose,
   onOpenActivities,
+  onOpenCodexThreads,
   onOpenSettings,
   onNewNormal,
   onNewTemporary,
@@ -217,6 +219,7 @@ export function SidebarDrawer({
           </View>
 
           {activeSession?.mode === "normal" && hasScope("activity") && (
+          <>
           <Pressable
             onPress={() => {
               onClose();
@@ -235,6 +238,17 @@ export function SidebarDrawer({
               </View>
             )}
           </Pressable>
+          <Pressable
+            onPress={() => {
+              onClose();
+              onOpenCodexThreads();
+            }}
+            style={[styles.navRow, { backgroundColor: c.surfaceMuted }]}
+          >
+            <Text style={[theme.typography.bodyMedium, { color: c.text }]}>项目会话</Text>
+            <Text style={[theme.typography.micro, { color: c.textMuted }]}>Codex</Text>
+          </Pressable>
+          </>
           )}
 
           <ScrollView style={styles.list} contentContainerStyle={{ paddingBottom: 16 }}>

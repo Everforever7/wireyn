@@ -45,7 +45,8 @@ cargo run --locked -p wireyn-node
 | WIREYN_PORT | 8787，固定绑定 127.0.0.1 |
 | WIREYN_SERVER_DB | data/server.sqlite |
 | WIREYN_NODE_TOKEN | 节点必填，配对返回 |
-| WIREYN_ROOT | 节点必填，已有项目目录 |
+| WIREYN_ROOT | 节点授权项目目录（单目录；与 `WIREYN_ROOTS` 二选一） |
+| WIREYN_ROOTS | 可选，多项目授权目录列表（Windows 用 `;` 分隔，POSIX 用 `:` 分隔），优先于 `WIREYN_ROOT` |
 | WIREYN_NODE_DB | data/node.sqlite，一个数据库只允许一个节点进程 |
 | WIREYN_SERVER | http://127.0.0.1:8787，跨机时使用 HTTPS，地址不要附加 /v1 |
 | WIREYN_CODEX_BIN | 可选，显式指定 `codex.exe` 路径；未设置时 Windows 自动查找 `PATH` 中的 `codex.exe` 或 npm 全局安装的原生 `codex.exe` |

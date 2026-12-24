@@ -20,9 +20,12 @@ import {
   type ActivitySummary,
   type ClientScope,
   type Device,
+  type DeviceThreadsResponse,
+  type ExternalThreadDetail,
   type Identity,
   type Message,
   type ModelsResponse,
+  type ResumeThreadRequest,
   type Session,
   type SessionMode,
   type WireynClient,
@@ -107,6 +110,16 @@ type WireynContextValue = {
   abortStreamingMessage: () => Promise<void>;
   issueDevicePairingCode: () => Promise<string>;
   revokeDevice: (deviceId: string) => Promise<void>;
+  loadDeviceThreads: (
+    deviceId: string,
+    params?: { cwd?: string; q?: string; refresh?: boolean },
+  ) => Promise<DeviceThreadsResponse>;
+  loadDeviceThreadDetail: (deviceId: string, threadId: string) => Promise<ExternalThreadDetail>;
+  resumeDeviceThread: (
+    deviceId: string,
+    threadId: string,
+    input: Omit<ResumeThreadRequest, "request_id"> & { request_id?: string },
+  ) => Promise<ActivityDetail>;
   requestNotifications: () => Promise<NotificationPermissionState>;
   pendingAttentionCount: number;
 };
@@ -790,6 +803,89 @@ function ConnectionProvider({ children, reset, restore }: {
     [isDemo, refreshDevices],
   );
 
+  const loadDeviceThreads = useCallback(
+    async (
+      deviceId: string,
+      params?: { cwd?: string; q?: string; refresh?: boolean },
+    ): Promise<DeviceThreadsResponse> => {
+      if (isDemo) {
+        const fx = demoFixturesRef.current ?? createMockFixtures();
+        demoFixturesRef.current = fx;
+        const cwd = params?.cwd?.trim().toLowerCase();
+        const q = params?.q?.trim().toLowerCase();
+        return {
+          ...fx.deviceThreads,
+          device_id: deviceId,
+          threads: fx.deviceThreads.threads.filter((th) => {
+            if (cwd && th.cwd.toLowerCase() !== cwd) return false;
+            if (
+              q &&
+              !`${th.title} ${th.preview} ${th.cwd}`.toLowerCase().includes(q)
+            ) {
+              return false;
+            }
+            return true;
+          }),
+        };
+      }
+      return clientRef.current!.deviceThreads(deviceId, params);
+    },
+    [isDemo],
+  );
+
+  const loadDeviceThreadDetail = useCallback(
+    async (deviceId: string, threadId: string): Promise<ExternalThreadDetail> => {
+      if (isDemo) {
+        const fx = demoFixturesRef.current ?? createMockFixtures();
+        demoFixturesRef.current = fx;
+        const summary =
+          fx.deviceThreads.threads.find((t) => t.thread_id === threadId) ??
+          fx.threadDetail.summary;
+        return { ...fx.threadDetail, summary };
+      }
+      return clientRef.current!.deviceThreadDetail(deviceId, threadId);
+    },
+    [isDemo],
+  );
+
+  const resumeDeviceThread = useCallback(
+    async (
+      deviceId: string,
+      threadId: string,
+      input: Omit<ResumeThreadRequest, "request_id"> & { request_id?: string },
+    ): Promise<ActivityDetail> => {
+      if (isDemo) {
+        const fx = demoFixturesRef.current ?? createMockFixtures();
+        const summary = fx.deviceThreads.threads.find((t) => t.thread_id === threadId);
+        if (summary?.active_warning && !input.force_if_active) {
+          throw new WireynApiError(
+            409,
+            "thread_possibly_active",
+            "该会话可能正在桌面端活跃，请确认后再继续。",
+          );
+        }
+        return {
+          ...fx.detail,
+          id: randomRequestId("demo-resume"),
+          title: input.title ?? summary?.title ?? fx.detail.title,
+          goal: input.prompt,
+          state: "queued",
+          summary: "（演示）已提交续聊任务，等待设备接收",
+          pending: [],
+          available_actions: ["cancel"],
+        };
+      }
+      const reqId = input.request_id ?? randomRequestId("resume");
+      const detail = await clientRef.current!.resumeDeviceThread(deviceId, threadId, {
+        ...input,
+        request_id: reqId,
+      });
+      await refreshActivities().catch(() => {});
+      return detail;
+    },
+    [isDemo, refreshActivities],
+  );
+
   const requestNotifications = useCallback(async () => {
     const perm = await requestNotificationPermission();
     setNotificationPermission(perm);
@@ -852,6 +948,9 @@ function ConnectionProvider({ children, reset, restore }: {
       abortStreamingMessage,
       issueDevicePairingCode,
       revokeDevice,
+      loadDeviceThreads,
+      loadDeviceThreadDetail,
+      resumeDeviceThread,
       requestNotifications,
       pendingAttentionCount,
     }),
@@ -897,6 +996,9 @@ function ConnectionProvider({ children, reset, restore }: {
       abortStreamingMessage,
       issueDevicePairingCode,
       revokeDevice,
+      loadDeviceThreads,
+      loadDeviceThreadDetail,
+      resumeDeviceThread,
       requestNotifications,
       pendingAttentionCount,
     ],

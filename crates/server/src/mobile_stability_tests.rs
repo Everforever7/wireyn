@@ -46,6 +46,8 @@ fn fixture() -> Result<(Connection, String)> {
             auth_scope: json!({}),
             device_id: "d".into(),
             prompt: "check".into(),
+            workspace: None,
+            resume_thread_id: None,
             budget_max_runs: 1,
             notify_on_complete: false,
         },

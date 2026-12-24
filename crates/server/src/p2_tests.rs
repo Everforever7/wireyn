@@ -158,6 +158,7 @@ async fn spawn_test_server(
         llm,
         hub: chat::GenerationHub::new(),
         notify: notify.clone(),
+        thread_notify: Arc::new(Notify::new()),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -386,6 +387,8 @@ async fn identity_sessions_and_temporary_isolation() -> Result<()> {
                 auth_scope: json!({}),
                 device_id: dev_id,
                 prompt: "do work".to_owned(),
+                workspace: None,
+                resume_thread_id: None,
                 budget_max_runs: 1,
                 notify_on_complete: true,
             },
@@ -641,6 +644,9 @@ async fn p2c_activity_lifecycle_approval_dedup_report_and_legacy() -> Result<()>
                 ],
                 active_run: None,
                 events: vec![],
+                workspaces: vec![],
+                threads: None,
+                thread_reads: vec![],
             },
         )?;
         let job = sync1.job.unwrap();
@@ -677,6 +683,9 @@ async fn p2c_activity_lifecycle_approval_dedup_report_and_legacy() -> Result<()>
                         },
                     },
                 ],
+                workspaces: vec![],
+                threads: None,
+                thread_reads: vec![],
             },
         )?;
         assert_eq!(sync2.ack, 2);
@@ -752,6 +761,9 @@ async fn p2c_activity_lifecycle_approval_dedup_report_and_legacy() -> Result<()>
                         },
                     },
                 ],
+                workspaces: vec![],
+                threads: None,
+                thread_reads: vec![],
             },
         )?;
     }
@@ -804,6 +816,8 @@ async fn p2c_multi_step_continuation_respects_budget_and_halts_on_interrupt() ->
                 auth_scope: json!({ "stop_auto_advance": false }),
                 device_id: id.clone(),
                 prompt: "step 1 work".to_owned(),
+                workspace: None,
+                resume_thread_id: None,
                 budget_max_runs: 2,
                 notify_on_complete: true,
             },
@@ -818,6 +832,9 @@ async fn p2c_multi_step_continuation_respects_budget_and_halts_on_interrupt() ->
                 capabilities: vec!["managed".into()],
                 active_run: None,
                 events: vec![],
+                workspaces: vec![],
+                threads: None,
+                thread_reads: vec![],
             },
         )?
         .job
@@ -839,6 +856,9 @@ async fn p2c_multi_step_continuation_respects_budget_and_halts_on_interrupt() ->
                         message: "step1 done".into(),
                     },
                 }],
+                workspaces: vec![],
+                threads: None,
+                thread_reads: vec![],
             },
         )?;
         let _ = detail;
@@ -868,6 +888,9 @@ async fn p2c_multi_step_continuation_respects_budget_and_halts_on_interrupt() ->
                 capabilities: vec!["managed".into()],
                 active_run: None,
                 events: vec![],
+                workspaces: vec![],
+                threads: None,
+                thread_reads: vec![],
             },
         )?
         .job
@@ -889,6 +912,9 @@ async fn p2c_multi_step_continuation_respects_budget_and_halts_on_interrupt() ->
                         message: "stopped".into(),
                     },
                 }],
+                workspaces: vec![],
+                threads: None,
+                thread_reads: vec![],
             },
         )?;
     }
@@ -902,5 +928,239 @@ async fn p2c_multi_step_continuation_respects_budget_and_halts_on_interrupt() ->
     };
     assert_eq!(state, "interrupted");
     assert_eq!(step_count_after, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_history_list_read_and_resume_guard() -> Result<()> {
+    let llm: Arc<dyn LlmBackend> = Arc::new(MockLlm::new(vec!["ok"]));
+    let (base, owner, db, _notify) = spawn_test_server(llm).await?;
+    let http = reqwest::Client::new();
+
+    // Pair node with history + resume capabilities and sync two authorized workspaces + threads.
+    let (dev_id, dev_token) = {
+        let mut conn = db.lock().unwrap();
+        let code = auth::issue(&conn)?;
+        auth::pair(&mut conn, &code, "MultiRoot PC")?
+    };
+    let idle_thread = ExternalThreadSummary {
+        thread_id: "th-idle".into(),
+        title: "重构存档逻辑".into(),
+        preview: "排查重复提交".into(),
+        cwd: r"S:\Projects\wireyn".into(),
+        updated_at: now() - 3600,
+        created_at: now() - 7200,
+        originator: "Codex Desktop".into(),
+        model: Some("gpt-5".into()),
+        git_branch: Some("main".into()),
+        status: "notLoaded".into(),
+        active_warning: false,
+    };
+    let active_thread = ExternalThreadSummary {
+        thread_id: "th-active".into(),
+        title: "桌面正在跑的任务".into(),
+        preview: "正在运行".into(),
+        cwd: r"S:\Projects\other".into(),
+        updated_at: now(),
+        created_at: now() - 60,
+        originator: "Codex Desktop".into(),
+        model: None,
+        git_branch: None,
+        status: "loaded".into(),
+        active_warning: true,
+    };
+    {
+        let mut conn = db.lock().unwrap();
+        store::sync(
+            &mut conn,
+            &dev_id,
+            SyncRequest {
+                version: VERSION,
+                instance_id: "pc-mr".into(),
+                capabilities: vec![
+                    "managed".into(),
+                    "history".into(),
+                    "resume".into(),
+                    "approval".into(),
+                ],
+                active_run: None,
+                events: vec![],
+                workspaces: vec![
+                    WorkspaceInfo {
+                        path: r"S:\Projects\wireyn".into(),
+                        name: "wireyn".into(),
+                    },
+                    WorkspaceInfo {
+                        path: r"S:\Projects\other".into(),
+                        name: "other".into(),
+                    },
+                ],
+                threads: Some(vec![idle_thread.clone(), active_thread.clone()]),
+                thread_reads: vec![],
+            },
+        )?;
+    }
+
+    // List devices includes workspaces.
+    let devs: Value = http
+        .get(format!("{base}/v1/devices"))
+        .bearer_auth(&owner)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(devs[0]["workspaces"].as_array().unwrap().len(), 2);
+
+    // Filter threads by cwd and keyword.
+    let filtered: Value = http
+        .get(format!("{base}/v1/devices/{dev_id}/threads?cwd=S%3A%5CProjects%5Cwireyn&q=%E5%AD%98%E6%A1%A3"))
+        .bearer_auth(&owner)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(filtered["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["threads"][0]["thread_id"], "th-idle");
+
+    // On-demand read round-trip via simulated /v1/sync responder.
+    let http_node = reqwest::Client::new();
+    let base_c = base.clone();
+    let dev_tok_c = dev_token.clone();
+    let idle_c = idle_thread.clone();
+    let responder = tokio::spawn(async move {
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let resp: SyncResponse = http_node
+                .post(format!("{base_c}/v1/sync"))
+                .bearer_auth(&dev_tok_c)
+                .json(&SyncRequest {
+                    version: VERSION,
+                    instance_id: "pc-mr".into(),
+                    capabilities: vec!["managed".into(), "history".into(), "resume".into()],
+                    active_run: None,
+                    events: vec![],
+                    workspaces: vec![],
+                    threads: None,
+                    thread_reads: vec![],
+                })
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if let Some(read_req) = resp.thread_reads.first() {
+                http_node
+                    .post(format!("{base_c}/v1/sync"))
+                    .bearer_auth(&dev_tok_c)
+                    .json(&SyncRequest {
+                        version: VERSION,
+                        instance_id: "pc-mr".into(),
+                        capabilities: vec!["managed".into(), "history".into(), "resume".into()],
+                        active_run: None,
+                        events: vec![],
+                        workspaces: vec![],
+                        threads: None,
+                        thread_reads: vec![ThreadReadResult {
+                            request_id: read_req.request_id.clone(),
+                            thread_id: read_req.thread_id.clone(),
+                            detail: Some(ExternalThreadDetail {
+                                summary: idle_c.clone(),
+                                turns: vec![ExternalThreadTurn {
+                                    turn_id: "turn-1".into(),
+                                    status: "completed".into(),
+                                    items: vec![ExternalThreadItem {
+                                        role: "assistant".into(),
+                                        text: "历史回复内容".into(),
+                                    }],
+                                }],
+                                truncated: false,
+                            }),
+                            error: None,
+                        }],
+                    })
+                    .send()
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+    });
+
+    let detail: Value = http
+        .get(format!("{base}/v1/devices/{dev_id}/threads/th-idle"))
+        .bearer_auth(&owner)
+        .send()
+        .await?
+        .json()
+        .await?;
+    responder.await?;
+    assert_eq!(detail["turns"][0]["items"][0]["text"], "历史回复内容");
+
+    // Active thread guard: 409 thread_possibly_active without force_if_active.
+    let blocked = http
+        .post(format!("{base}/v1/devices/{dev_id}/threads/th-active/resume"))
+        .bearer_auth(&owner)
+        .json(&json!({ "request_id": "res-act-1", "prompt": "continue" }))
+        .send()
+        .await?;
+    assert_eq!(blocked.status(), 409);
+    let blocked_json: Value = blocked.json().await?;
+    assert_eq!(blocked_json["error"]["code"], "thread_possibly_active");
+
+    // Temporary session cannot resume persistent Codex threads.
+    let temp: Value = http
+        .post(format!("{base}/v1/sessions"))
+        .bearer_auth(&owner)
+        .json(&json!({ "mode": "temporary" }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let temp_id = temp["id"].as_str().unwrap();
+    let temp_res = http
+        .post(format!("{base}/v1/devices/{dev_id}/threads/th-idle/resume"))
+        .bearer_auth(&owner)
+        .json(&json!({ "request_id": "res-temp", "prompt": "hi", "session_id": temp_id }))
+        .send()
+        .await?;
+    assert_eq!(temp_res.status(), 409);
+
+    // Force resuming creates an Activity + P1 job carrying workspace and resume_thread_id.
+    let forced = http
+        .post(format!("{base}/v1/devices/{dev_id}/threads/th-active/resume"))
+        .bearer_auth(&owner)
+        .json(&json!({
+            "request_id": "res-act-ok",
+            "prompt": "接着排查",
+            "force_if_active": true
+        }))
+        .send()
+        .await?;
+    assert_eq!(forced.status(), 200);
+    let forced_json: Value = forced.json().await?;
+    assert!(forced_json["id"].as_str().is_some());
+
+    let job = {
+        let mut conn = db.lock().unwrap();
+        store::sync(
+            &mut conn,
+            &dev_id,
+            SyncRequest {
+                version: VERSION,
+                instance_id: "pc-mr".into(),
+                capabilities: vec!["managed".into(), "history".into(), "resume".into()],
+                active_run: None,
+                events: vec![],
+                workspaces: vec![],
+                threads: None,
+                thread_reads: vec![],
+            },
+        )?
+        .job
+        .unwrap()
+    };
+    assert_eq!(job.workspace.as_deref(), Some(r"S:\Projects\other"));
+    assert_eq!(job.resume_thread_id.as_deref(), Some("th-active"));
     Ok(())
 }

@@ -17,6 +17,9 @@ fn dispatch_and_replay() -> anyhow::Result<()> {
         capabilities: vec!["managed".into(), "approval".into()],
         active_run: None,
         events: vec![],
+        workspaces: vec![],
+        threads: None,
+        thread_reads: vec![],
     };
     let job = store::sync(&mut db, &id, req.clone())?.job.unwrap();
     req.active_run = Some(job.run_id.clone());

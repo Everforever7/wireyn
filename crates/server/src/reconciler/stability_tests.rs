@@ -21,6 +21,8 @@ fn fixture() -> Result<Connection> {
             auth_scope: json!({"client_id":"c"}),
             device_id: "d".into(),
             prompt: "check".into(),
+            workspace: None,
+            resume_thread_id: None,
             budget_max_runs: 1,
             notify_on_complete: false,
         },

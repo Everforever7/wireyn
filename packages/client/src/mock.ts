@@ -2,6 +2,8 @@ import type {
   ActivitiesPage,
   ActivityDetail,
   Device,
+  DeviceThreadsResponse,
+  ExternalThreadDetail,
   Identity,
   MessagesPage,
   ModelsResponse,
@@ -49,7 +51,11 @@ export function createMockFixtures() {
     {
       device_id: "d-home-pc",
       name: "Home PC",
-      capabilities: ["managed", "steer", "interrupt", "approval"],
+      capabilities: ["managed", "steer", "interrupt", "approval", "history", "resume"],
+      workspaces: [
+        { path: "S:\\Projects\\wireyn", name: "wireyn" },
+        { path: "S:\\Projects\\tempProjects", name: "tempProjects" },
+      ],
       online: true,
       last_seen: now,
       revoked: false,
@@ -263,5 +269,71 @@ export function createMockFixtures() {
     available_actions: ["respond", "steer", "interrupt"],
   };
 
-  return { identity, models, devices, sessions, messages, activities, detail };
+  const deviceThreads: DeviceThreadsResponse = {
+    device_id: "d-home-pc",
+    device_name: "Home PC",
+    device_online: true,
+    capabilities: ["managed", "steer", "interrupt", "approval", "history", "resume"],
+    workspaces: [
+      { path: "S:\\Projects\\wireyn", name: "wireyn" },
+      { path: "S:\\Projects\\tempProjects", name: "tempProjects" },
+    ],
+    synced_at: now - 15,
+    threads: [
+      {
+        thread_id: "th-demo-idle",
+        title: "完善移动端活动详情页",
+        preview: "把审批倒计时和错误提示接进 ActivityDetailScreen",
+        cwd: "S:\\Projects\\wireyn",
+        updated_at: now - 3600,
+        created_at: now - 7200,
+        originator: "Codex Desktop",
+        model: "gpt-5",
+        git_branch: "main",
+        status: "notLoaded",
+        active_warning: false,
+      },
+      {
+        thread_id: "th-demo-active",
+        title: "桌面端正在进行的调研",
+        preview: "整理多目录白名单和 resume 边界",
+        cwd: "S:\\Projects\\tempProjects",
+        updated_at: now - 30,
+        created_at: now - 1800,
+        originator: "Codex Desktop",
+        model: "gpt-5",
+        git_branch: "main",
+        status: "loaded",
+        active_warning: true,
+      },
+    ],
+  };
+
+  const threadDetail: ExternalThreadDetail = {
+    summary: deviceThreads.threads[0]!,
+    truncated: false,
+    turns: [
+      {
+        turn_id: "demo-turn-1",
+        status: "completed",
+        items: [
+          { role: "user", text: "检查 ActivityDetailScreen 的审批状态显示逻辑。" },
+          { role: "tool", text: "[command completed] npm run typecheck" },
+          { role: "assistant", text: "已核对倒计时、过期隐藏和权限校验，类型检查通过。" },
+        ],
+      },
+    ],
+  };
+
+  return {
+    identity,
+    models,
+    devices,
+    sessions,
+    messages,
+    activities,
+    detail,
+    deviceThreads,
+    threadDetail,
+  };
 }

@@ -1,13 +1,18 @@
 mod store;
 mod worker;
 
-use std::{env, net::IpAddr, path::PathBuf, time::Duration};
+use std::{collections::HashSet, env, net::IpAddr, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, StatusCode, Url, redirect::Policy};
-use tokio::time::sleep;
+use tokio::sync::mpsc;
+use tokio::time::{Instant, sleep};
 use uuid::Uuid;
-use wireyn_protocol::{SyncRequest, SyncResponse, VERSION};
+use wireyn_codex::AuthorizedRoots;
+use wireyn_protocol::{
+    Event, ExternalThreadSummary, Outcome, SyncRequest, SyncResponse, ThreadReadRequest,
+    ThreadReadResult, VERSION,
+};
 
 use store::Store;
 use worker::Worker;
@@ -90,16 +95,57 @@ async fn while_running<T>(
     worker: &mut Option<Worker>,
     db: &mut Store,
     operation: impl Future<Output = T>,
-) -> Result<T> {
+) -> Result<(T, bool)> {
     tokio::pin!(operation);
     if let Some(current) = worker {
         tokio::select! {
-            output = &mut operation => return Ok(output),
+            output = &mut operation => return Ok((output, false)),
             done = current.pump(db) => done?,
         }
         *worker = None;
+        return Ok((operation.await, true));
     }
-    Ok(operation.await)
+    Ok((operation.await, false))
+}
+
+fn spawn_list_threads(
+    roots: AuthorizedRoots,
+    tx: mpsc::Sender<Vec<ExternalThreadSummary>>,
+) {
+    tokio::spawn(async move {
+        match wireyn_codex::list_threads(&roots, 100).await {
+            Ok(list) => {
+                let _ = tx.send(list).await;
+            }
+            Err(err) => {
+                eprintln!("读取 Codex 会话列表失败: {err:#}");
+            }
+        }
+    });
+}
+
+fn spawn_read_thread(
+    roots: AuthorizedRoots,
+    req: ThreadReadRequest,
+    tx: mpsc::Sender<ThreadReadResult>,
+) {
+    tokio::spawn(async move {
+        let result = match wireyn_codex::read_thread(&roots, &req.thread_id).await {
+            Ok(detail) => ThreadReadResult {
+                request_id: req.request_id,
+                thread_id: req.thread_id,
+                detail: Some(detail),
+                error: None,
+            },
+            Err(err) => ThreadReadResult {
+                request_id: req.request_id,
+                thread_id: req.thread_id,
+                detail: None,
+                error: Some(format!("{err:#}")),
+            },
+        };
+        let _ = tx.send(result).await;
+    });
 }
 
 fn main() -> Result<()> {
@@ -110,12 +156,8 @@ fn main() -> Result<()> {
 
 async fn run(token: String) -> Result<()> {
     let server = Server::from_env(token)?;
-    let root = env::var_os("WIREYN_ROOT").context("缺少 WIREYN_ROOT")?;
-    ensure!(!root.is_empty(), "WIREYN_ROOT 不能为空");
-    let root = PathBuf::from(root)
-        .canonicalize()
-        .context("无法访问 WIREYN_ROOT")?;
-    ensure!(root.is_dir(), "WIREYN_ROOT 必须是目录");
+    let roots = AuthorizedRoots::from_env()?;
+    let workspaces = roots.workspaces();
     let path = env::var_os("WIREYN_NODE_DB")
         .map(PathBuf::from)
         .unwrap_or_else(|| "data/node.sqlite".into());
@@ -127,7 +169,31 @@ async fn run(token: String) -> Result<()> {
     let mut worker: Option<Worker> = None;
     let mut retry = 1;
 
+    let (threads_tx, mut threads_rx) = mpsc::channel::<Vec<ExternalThreadSummary>>(2);
+    let (reads_tx, mut reads_rx) = mpsc::channel::<ThreadReadResult>(8);
+    let mut seen_reads: HashSet<String> = HashSet::new();
+    let mut active_reads: usize = 0;
+    let mut list_in_flight = false;
+    let mut next_refresh_at = Instant::now();
+    let mut pending_threads: Option<Vec<ExternalThreadSummary>> = None;
+    let mut pending_reads: Vec<ThreadReadResult> = Vec::new();
+
     loop {
+        while let Ok(list) = threads_rx.try_recv() {
+            list_in_flight = false;
+            pending_threads = Some(list);
+        }
+        while let Ok(res) = reads_rx.try_recv() {
+            active_reads = active_reads.saturating_sub(1);
+            pending_reads.push(res);
+        }
+
+        if worker.is_none() && !list_in_flight && Instant::now() >= next_refresh_at {
+            list_in_flight = true;
+            next_refresh_at = Instant::now() + Duration::from_secs(30);
+            spawn_list_threads(roots.clone(), threads_tx.clone());
+        }
+
         let mut events = db.batch()?;
         // Publish the terminal event only once the executor has released its slot.
         if let Some(active) = &worker
@@ -139,17 +205,27 @@ async fn run(token: String) -> Result<()> {
         {
             events.pop();
         }
+        let sent_threads = pending_threads.take();
+        let sent_reads = std::mem::take(&mut pending_reads);
         let request = SyncRequest {
             version: VERSION,
             instance_id: server.instance_id.clone(),
-            capabilities: ["managed", "steer", "interrupt", "approval"]
+            capabilities: ["managed", "steer", "interrupt", "approval", "history", "resume"]
                 .map(String::from)
                 .into(),
             // Replaying a finished run must not consume its one-shot actions.
             active_run: worker.as_ref().map(|w| w.run_id.clone()),
             events,
+            workspaces: workspaces.clone(),
+            threads: sent_threads.clone(),
+            thread_reads: sent_reads.clone(),
         };
-        let response = match while_running(&mut worker, &mut db, server.sync(&request)).await? {
+        let (sync_outcome, finished_worker) =
+            while_running(&mut worker, &mut db, server.sync(&request)).await?;
+        if finished_worker {
+            next_refresh_at = Instant::now();
+        }
+        let response = match sync_outcome {
             Ok(Some(body)) => body,
             Ok(None) => {
                 eprintln!("节点授权已撤销，停止运行");
@@ -159,8 +235,21 @@ async fn run(token: String) -> Result<()> {
                 return Ok(());
             }
             Err(error) => {
+                // Keep unsent metadata/read results for the next successful sync.
+                if pending_threads.is_none() {
+                    pending_threads = sent_threads;
+                }
+                if !sent_reads.is_empty() {
+                    let mut combined = sent_reads;
+                    combined.append(&mut pending_reads);
+                    pending_reads = combined;
+                }
                 eprintln!("同步失败，{retry} 秒后重试: {error:#}");
-                while_running(&mut worker, &mut db, sleep(Duration::from_secs(retry))).await?;
+                let (_, finished) =
+                    while_running(&mut worker, &mut db, sleep(Duration::from_secs(retry))).await?;
+                if finished {
+                    next_refresh_at = Instant::now();
+                }
                 retry = (retry * 2).min(30);
                 continue;
             }
@@ -170,11 +259,42 @@ async fn run(token: String) -> Result<()> {
         if !valid {
             eprintln!("忽略与本批事件不匹配的 ack，保留待发送事件");
         }
+        if response.refresh_threads && !list_in_flight {
+            list_in_flight = true;
+            next_refresh_at = Instant::now() + Duration::from_secs(30);
+            spawn_list_threads(roots.clone(), threads_tx.clone());
+        }
+        for req in response.thread_reads {
+            if active_reads >= 2 {
+                break;
+            }
+            if seen_reads.len() > 512 {
+                seen_reads.clear();
+            }
+            if seen_reads.insert(req.request_id.clone()) {
+                active_reads += 1;
+                spawn_read_thread(roots.clone(), req, reads_tx.clone());
+            }
+        }
         if let Some(job) = response.job {
             if worker.is_some() {
                 eprintln!("节点已有活动任务，忽略额外派发");
             } else if db.begin(&job)? {
-                worker = Some(Worker::start(job, root.clone()));
+                match roots.resolve(job.workspace.as_deref()) {
+                    Ok(resolved_root) => {
+                        worker = Some(Worker::start(job, resolved_root));
+                    }
+                    Err(err) => {
+                        eprintln!("拒绝执行未授权工作目录任务 {}: {err:#}", job.task_id);
+                        db.push(
+                            &job.run_id,
+                            &Event::Finished {
+                                status: Outcome::Failed,
+                                message: "工作目录不在节点授权范围内".into(),
+                            },
+                        )?;
+                    }
+                }
             }
         }
         if let Some(active) = &mut worker {
@@ -188,7 +308,11 @@ async fn run(token: String) -> Result<()> {
                 .first()
                 .is_some_and(|e| response.ack >= e.seq);
         if !advanced {
-            while_running(&mut worker, &mut db, sleep(Duration::from_millis(500))).await?;
+            let (_, finished) =
+                while_running(&mut worker, &mut db, sleep(Duration::from_millis(500))).await?;
+            if finished {
+                next_refresh_at = Instant::now();
+            }
         }
     }
 }

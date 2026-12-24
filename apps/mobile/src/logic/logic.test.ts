@@ -7,6 +7,7 @@ import {
   getActivityStatusMeta,
   groupActivities,
   groupSessionsByRecency,
+  groupThreadsByProject,
   isApprovalActionable,
 } from "./format.ts";
 import { buildPrivacySafeNotification } from "./notifications.ts";
@@ -144,4 +145,55 @@ test("isApprovalActionable enforces scope, capability, and expiry", () => {
   assert.equal(isApprovalActionable(approval, ["steer"], ["chat", "approve"], 100), false);
   assert.equal(formatRemainingSeconds(200, 135), "剩余 1 分 5 秒");
   assert.equal(formatRemainingSeconds(100, 100), "已过期");
+});
+
+test("groupThreadsByProject groups by cwd and sorts by latest update", () => {
+  const groups = groupThreadsByProject([
+    {
+      thread_id: "t1",
+      title: "Alpha old",
+      preview: "",
+      cwd: "S:\\Projects\\alpha",
+      updated_at: 100,
+      created_at: 50,
+      originator: "Codex Desktop",
+      model: null,
+      git_branch: "main",
+      status: "notLoaded",
+      active_warning: false,
+    },
+    {
+      thread_id: "t2",
+      title: "Beta new",
+      preview: "",
+      cwd: "S:\\Projects\\beta",
+      updated_at: 500,
+      created_at: 400,
+      originator: "Codex Desktop",
+      model: null,
+      git_branch: null,
+      status: "loaded",
+      active_warning: true,
+    },
+    {
+      thread_id: "t3",
+      title: "Alpha newer",
+      preview: "",
+      cwd: "S:\\Projects\\alpha",
+      updated_at: 300,
+      created_at: 200,
+      originator: "Codex Desktop",
+      model: null,
+      git_branch: "feat",
+      status: "notLoaded",
+      active_warning: false,
+    },
+  ]);
+  assert.deepEqual(
+    groups.map((g) => [g.name, g.items.map((i) => i.thread_id)]),
+    [
+      ["beta", ["t2"]],
+      ["alpha", ["t3", "t1"]],
+    ],
+  );
 });
