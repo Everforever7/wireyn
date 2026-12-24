@@ -1,0 +1,29 @@
+# Local instance data and private extensions
+/data/
+/wireyn-data/
+/private/
+/wireyn-private/
+/secrets/
+.env
+.env.*
+!.env.example
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Rust, JS and Expo
+/target/
+node_modules/
+dist/
+.expo/
+coverage/
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
