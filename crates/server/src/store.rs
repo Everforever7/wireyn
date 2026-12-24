@@ -10,6 +10,42 @@ pub fn init(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("schema.sql"))?;
     Ok(())
 }
+
+pub fn next_change_seq(db: &Connection) -> Result<i64> {
+    let seq: String = db.query_row(
+        "UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+         WHERE key = 'change_seq' RETURNING value",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(seq.parse()?)
+}
+
+pub fn current_change_seq(db: &Connection) -> Result<i64> {
+    let seq: String = db
+        .query_row("SELECT value FROM meta WHERE key = 'change_seq'", [], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .unwrap_or_else(|| "0".to_owned());
+    Ok(seq.parse()?)
+}
+
+pub fn get_meta(db: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+        .optional()?)
+}
+
+pub fn set_meta(db: &Connection, key: &str, value: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
 fn id() -> String {
     Uuid::new_v4().to_string()
 }

@@ -1,153 +1,234 @@
+mod activity;
 mod auth;
+mod chat;
+mod error;
+mod llm;
+mod reconciler;
 mod store;
-use axum::{
-    Json, Router,
-    extract::{DefaultBodyLimit, Path, Query, Request, State},
-    http::{HeaderMap, StatusCode},
-    middleware::{self, Next},
-    response::Response,
-    routing::{delete, get, post},
-};
-use rusqlite::{Connection, params};
-use serde::Deserialize;
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+
 use std::{
     env,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
+
+use axum::{
+    Extension, Json, Router,
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::HeaderMap,
+    middleware::{self, Next},
+    response::Response,
+    routing::{delete, get, patch, post},
+};
+use rusqlite::{Connection, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
 use wireyn_protocol::{Command, SyncRequest, SyncResponse, now};
 
+use auth::{
+    DEFAULT_MOBILE_SCOPES, Principal, SCOPE_ACTIVITY, SCOPE_CHAT, SCOPE_CLIENTS_MANAGE,
+    SCOPE_DEVICES_MANAGE, SCOPE_DEVICES_READ,
+};
+mod streaming;
+use error::{ApiError, ApiResult};
+use llm::{LlmBackend, OpenAiBackend};
+use streaming::stream_message;
+
 #[derive(Clone)]
-struct App {
-    db: Arc<Mutex<Connection>>,
-    secret: [u8; 32],
+pub(crate) struct App {
+    pub db: Arc<Mutex<Connection>>,
+    pub secret: [u8; 32],
+    pub llm: Arc<dyn LlmBackend>,
+    pub hub: chat::GenerationHub,
+    pub notify: Arc<Notify>,
 }
-type Api<T> = Result<Json<T>, StatusCode>;
+
 impl App {
     async fn query<T: Send + 'static>(
         &self,
-        f: impl FnOnce(&mut Connection) -> anyhow::Result<T> + Send + 'static,
-    ) -> Api<T> {
+        f: impl FnOnce(&mut Connection) -> Result<T, ApiError> + Send + 'static,
+    ) -> ApiResult<T> {
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
-            let mut db = db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            f(&mut db).map(Json).map_err(|e| {
-                if e.is::<rusqlite::Error>()
-                    && !matches!(
-                        e.downcast_ref::<rusqlite::Error>(),
-                        Some(rusqlite::Error::QueryReturnedNoRows)
-                    )
-                {
-                    eprintln!("database operation failed: {e}");
-                    return StatusCode::INTERNAL_SERVER_ERROR;
-                }
-                StatusCode::CONFLICT
-            })
+            let mut conn = db
+                .lock()
+                .map_err(|_| ApiError::internal(anyhow::anyhow!("database mutex poisoned")))?;
+            f(&mut conn).map(Json)
         })
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(ApiError::internal)?
+    }
+
+    async fn query_raw<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T, ApiError> + Send + 'static,
+    ) -> Result<T, ApiError> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = db
+                .lock()
+                .map_err(|_| ApiError::internal(anyhow::anyhow!("database mutex poisoned")))?;
+            f(&mut conn)
+        })
+        .await
+        .map_err(ApiError::internal)?
     }
 }
-fn bearer(h: &HeaderMap) -> Result<String, StatusCode> {
+
+fn bearer(h: &HeaderMap) -> Result<String, ApiError> {
     h.get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(String::from)
-        .ok_or(StatusCode::UNAUTHORIZED)
+        .ok_or_else(|| ApiError::unauthorized("missing or invalid bearer token"))
 }
-async fn owner(
+
+async fn authenticate_principal(
     State(app): State<App>,
-    request: Request,
+    mut request: Request,
     next: Next,
-) -> Result<Response, StatusCode> {
-    let hash: [u8; 32] = Sha256::digest(bearer(request.headers())?).into();
-    if hash != app.secret {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+) -> Result<Response, ApiError> {
+    let token = bearer(request.headers())?;
+    let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let principal = if auth::constant_time_hash_eq(&hash, &app.secret) {
+        Principal::Owner
+    } else {
+        app.query_raw(move |db| {
+            auth::authenticate_client(db, &token)
+                .map_err(ApiError::internal)?
+                .ok_or_else(|| ApiError::unauthorized("invalid or revoked token"))
+        })
+        .await?
+    };
+    request.extensions_mut().insert(principal);
     Ok(next.run(request).await)
 }
-async fn issue(State(app): State<App>) -> Api<Value> {
-    app.query(|db| Ok(json!({"code":auth::issue(db)?}))).await
+
+// ---------- P1 & device routes ----------
+
+async fn issue(State(app): State<App>, Extension(p): Extension<Principal>) -> ApiResult<Value> {
+    p.require(SCOPE_DEVICES_MANAGE)?;
+    app.query(|db| Ok(json!({"code": auth::issue(db)?}))).await
 }
+
 #[derive(Deserialize)]
 struct Pair {
     code: String,
     name: String,
 }
-async fn pair(State(app): State<App>, Json(p): Json<Pair>) -> Api<Value> {
+
+async fn pair(State(app): State<App>, Json(p): Json<Pair>) -> ApiResult<Value> {
     if p.name.trim().is_empty() || p.name.len() > 128 {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(ApiError::bad_request("device name must be 1..=128 bytes"));
     }
     app.query(move |db| {
         let (device_id, token) = auth::pair(db, &p.code, p.name.trim())?;
-        Ok(json!({"device_id":device_id,"token":token}))
+        Ok(json!({"device_id": device_id, "token": token}))
     })
     .await
 }
+
 async fn sync(
     State(app): State<App>,
     h: HeaderMap,
     Json(req): Json<SyncRequest>,
-) -> Api<SyncResponse> {
+) -> ApiResult<SyncResponse> {
     let token = bearer(&h)?;
-    let Json(reply) = app
-        .query(move |db| {
+    let reply = app
+        .query_raw(move |db| {
             auth::authenticate(db, &token)?
                 .map(|id| store::sync(db, &id, req))
                 .transpose()
+                .map_err(ApiError::from)
         })
         .await?;
-    reply.map(Json).ok_or(StatusCode::UNAUTHORIZED)
+    let resp = reply.ok_or_else(|| ApiError::unauthorized("invalid or revoked node token"))?;
+    app.notify.notify_one();
+    Ok(Json(resp))
 }
-async fn revoke(State(app): State<App>, Path(device): Path<String>) -> Api<Value> {
-    app.query(move |db| {
-        store::revoke(db, &device)?;
-        Ok(json!({"revoked":true}))
-    })
-    .await
+
+async fn revoke(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Path(device): Path<String>,
+) -> ApiResult<Value> {
+    p.require(SCOPE_DEVICES_MANAGE)?;
+    let res = app
+        .query(move |db| {
+            store::revoke(db, &device)?;
+            Ok(json!({"revoked": true}))
+        })
+        .await?;
+    app.notify.notify_one();
+    Ok(res)
 }
+
 #[derive(Deserialize)]
 struct Submit {
     device_id: String,
     request_id: String,
     prompt: String,
 }
-async fn submit(State(app): State<App>, Json(s): Json<Submit>) -> Api<Value> {
+
+async fn submit(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Json(s): Json<Submit>,
+) -> ApiResult<Value> {
+    if !p.is_owner() {
+        return Err(ApiError::forbidden("owner token required"));
+    }
     app.query(move |db| {
-        Ok(json!({"task_id":store::submit(db,&s.request_id,&s.device_id,&s.prompt)?}))
+        Ok(json!({"task_id": store::submit(db, &s.request_id, &s.device_id, &s.prompt)?}))
     })
     .await
 }
+
 #[derive(Deserialize)]
 struct Control {
     request_id: String,
     command: Command,
 }
+
 async fn control(
     State(app): State<App>,
+    Extension(p): Extension<Principal>,
     Path(task): Path<String>,
     Json(c): Json<Control>,
-) -> Api<Value> {
+) -> ApiResult<Value> {
+    if !p.is_owner() {
+        return Err(ApiError::forbidden("owner token required"));
+    }
     app.query(move |db| {
         store::action(db, &task, &c.request_id, &c.command)?;
-        Ok(json!({"accepted":true}))
+        Ok(json!({"accepted": true}))
     })
     .await
 }
-async fn cancel(State(app): State<App>, Path(task): Path<String>) -> Api<Value> {
+
+async fn cancel(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Path(task): Path<String>,
+) -> ApiResult<Value> {
+    if !p.is_owner() {
+        return Err(ApiError::forbidden("owner token required"));
+    }
     app.query(move |db| {
-        anyhow::ensure!(
-            db.execute(
-                "UPDATE tasks SET state='cancelled' WHERE id=? AND state='queued'",
-                [task]
-            )? == 1
-        );
-        Ok(json!({"cancelled":true}))
+        let changed = db.execute(
+            "UPDATE tasks SET state='cancelled' WHERE id=? AND state='queued'",
+            [task],
+        )?;
+        if changed != 1 {
+            return Err(ApiError::conflict("task is not queued or does not exist"));
+        }
+        Ok(json!({"cancelled": true}))
     })
     .await
 }
+
 fn list(db: &Connection, sql: &str, args: impl rusqlite::Params) -> anyhow::Result<Value> {
     let mut stmt = db.prepare(sql)?;
     let mut rows = stmt.query(args)?;
@@ -157,49 +238,66 @@ fn list(db: &Connection, sql: &str, args: impl rusqlite::Params) -> anyhow::Resu
     }
     Ok(Value::Array(values))
 }
-async fn devices(State(app): State<App>) -> Api<Value> {
-    app.query(|db|list(db,"SELECT json_object('device_id',id,'name',name,'last_seen',last_seen,
- 'revoked',json(iif(revoked,'true','false')),'online',json(iif(revoked=0 AND last_seen>=?,'true','false')),
- 'capabilities',json(capabilities)) FROM devices ORDER BY rowid DESC",[now()-store::ONLINE])).await
-}
-const TASKS:&str="SELECT json_object('task_id',t.id,'run_id',run_id,'device_id',device_id,
- 'prompt',prompt,'state',CASE WHEN state IN ('running','dispatched') AND (last_seen<?1 OR instance!=instance_id)
- THEN 'unknown' ELSE state END,'cursor',cursor,'created',created,'thread_id',thread_id,'turn_id',turn_id)
- FROM tasks t JOIN devices d ON d.id=t.device_id";
-async fn tasks(State(app): State<App>) -> Api<Value> {
+
+async fn devices(State(app): State<App>, Extension(p): Extension<Principal>) -> ApiResult<Value> {
+    p.require(SCOPE_DEVICES_READ)?;
     app.query(|db| {
-        list(
+        Ok(list(
             db,
-            &format!("{TASKS} ORDER BY t.rowid DESC LIMIT 100"),
+            "SELECT json_object('device_id',id,'name',name,'last_seen',last_seen,
+ 'revoked',json(iif(revoked,'true','false')),'online',json(iif(revoked=0 AND last_seen>=?,'true','false')),
+ 'capabilities',json(capabilities)) FROM devices ORDER BY rowid DESC",
             [now() - store::ONLINE],
-        )
+        )?)
     })
     .await
 }
+
+const TASKS: &str = "SELECT json_object('task_id',t.id,'run_id',run_id,'device_id',device_id,
+ 'prompt',prompt,'state',CASE WHEN state IN ('running','dispatched') AND (last_seen<?1 OR instance!=instance_id)
+ THEN 'unknown' ELSE state END,'cursor',cursor,'created',created,'thread_id',thread_id,'turn_id',turn_id)
+ FROM tasks t JOIN devices d ON d.id=t.device_id
+ WHERE NOT EXISTS (SELECT 1 FROM removed_activity_tasks r WHERE r.task_id=t.id)";
+
+async fn tasks(State(app): State<App>, Extension(p): Extension<Principal>) -> ApiResult<Value> {
+    p.require(SCOPE_ACTIVITY)?;
+    app.query(|db| {
+        Ok(list(
+            db,
+            &format!("{TASKS} ORDER BY t.rowid DESC LIMIT 100"),
+            [now() - store::ONLINE],
+        )?)
+    })
+    .await
+}
+
 #[derive(Deserialize, Default)]
 struct Page {
     #[serde(default)]
     after: i64,
 }
+
 async fn detail(
     State(app): State<App>,
+    Extension(p): Extension<Principal>,
     Path(task): Path<String>,
     Query(page): Query<Page>,
-) -> Api<Value> {
+) -> ApiResult<Value> {
+    p.require(SCOPE_ACTIVITY)?;
     if page.after < 0 {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(ApiError::bad_request("after must be non-negative"));
     }
     app.query(move |db| snapshot(db, &task, page.after)).await
 }
 
-fn snapshot(db: &Connection, task: &str, after: i64) -> anyhow::Result<Value> {
+pub(crate) fn snapshot(db: &Connection, task: &str, after: i64) -> Result<Value, ApiError> {
     let mut rows = list(
         db,
-        &format!("{TASKS} WHERE t.id=?2"),
+        &format!("{TASKS} AND t.id=?2"),
         params![now() - store::ONLINE, task],
     )?;
     let Some(mut result) = rows.as_array_mut().and_then(Vec::pop) else {
-        anyhow::bail!("unknown task")
+        return Err(ApiError::not_found("unknown task"));
     };
     result["events"] = list(
         db,
@@ -221,6 +319,355 @@ fn snapshot(db: &Connection, task: &str, after: i64) -> anyhow::Result<Value> {
     Ok(result)
 }
 
+// ---------- P2 client pairing routes ----------
+
+#[derive(Deserialize, Default)]
+struct IssueClientRequest {
+    scopes: Option<Vec<String>>,
+}
+
+async fn issue_client(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    body: Option<Json<IssueClientRequest>>,
+) -> ApiResult<Value> {
+    p.require(SCOPE_CLIENTS_MANAGE)?;
+    let scopes = body.and_then(|Json(b)| b.scopes).unwrap_or_else(|| {
+        DEFAULT_MOBILE_SCOPES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    });
+    app.query(move |db| {
+        for scope in &scopes {
+            p.require_live(db, scope)?;
+        }
+        let (code, valid, expires_at) =
+            auth::issue_client(db, &scopes).map_err(|e| ApiError::bad_request(e.to_string()))?;
+        Ok(json!({
+            "code": code,
+            "scopes": valid,
+            "expires_at": expires_at,
+        }))
+    })
+    .await
+}
+
+async fn pair_client(State(app): State<App>, Json(p): Json<Pair>) -> ApiResult<Value> {
+    if p.name.trim().is_empty() || p.name.len() > 128 {
+        return Err(ApiError::bad_request("client name must be 1..=128 bytes"));
+    }
+    app.query(move |db| {
+        let (client, token) = auth::pair_client(db, &p.code, p.name.trim())?;
+        Ok(json!({
+            "client_id": client.client_id,
+            "name": client.name,
+            "scopes": client.scopes,
+            "token": token,
+        }))
+    })
+    .await
+}
+
+async fn list_clients(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<Vec<auth::ClientInfo>> {
+    p.require(SCOPE_CLIENTS_MANAGE)?;
+    app.query(|db| Ok(auth::list_clients(db)?)).await
+}
+
+async fn revoke_client(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    p.require(SCOPE_CLIENTS_MANAGE)?;
+    app.query(move |db| {
+        let ok = auth::revoke_client(db, &id)?;
+        if !ok {
+            return Err(ApiError::not_found("active client not found"));
+        }
+        Ok(json!({"revoked": true}))
+    })
+    .await
+}
+
+// ---------- P2 identity & models ----------
+
+async fn get_identity(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<chat::Identity> {
+    p.require(SCOPE_CHAT)?;
+    app.query(|db| chat::get_identity(db)).await
+}
+
+async fn patch_identity(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Json(req): Json<chat::UpdateIdentity>,
+) -> ApiResult<chat::Identity> {
+    p.require(SCOPE_CHAT)?;
+    app.query(move |db| chat::update_identity(db, req)).await
+}
+
+async fn get_models(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<Value> {
+    p.require(SCOPE_CHAT)?;
+    let db_override = app
+        .query_raw(|db| store::get_meta(db, "default_model").map_err(ApiError::from))
+        .await?;
+    let cfg = app.llm.config();
+    Ok(Json(json!({
+        "configured": cfg.is_configured(),
+        "default_model": cfg.default_model(db_override.as_deref()),
+        "models": cfg.models,
+    })))
+}
+
+#[derive(Deserialize)]
+struct SetDefaultModel {
+    model: String,
+}
+
+async fn patch_default_model(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Json(req): Json<SetDefaultModel>,
+) -> ApiResult<Value> {
+    p.require(SCOPE_CHAT)?;
+    let target = req.model.trim().to_owned();
+    let available = app.llm.config().available_ids();
+    if !available.iter().any(|id| id == &target) {
+        return Err(ApiError::model_unavailable(&target, available));
+    }
+    let target_c = target.clone();
+    app.query_raw(move |db| {
+        store::set_meta(db, "default_model", &target_c).map_err(ApiError::from)
+    })
+    .await?;
+    Ok(Json(json!({ "default_model": target })))
+}
+
+// ---------- P2 sessions & messages ----------
+
+async fn list_sessions(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Query(q): Query<chat::SessionsQuery>,
+) -> ApiResult<Vec<chat::Session>> {
+    p.require(SCOPE_CHAT)?;
+    app.query(move |db| chat::list_sessions(db, &q)).await
+}
+
+async fn create_session(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Json(req): Json<chat::CreateSession>,
+) -> ApiResult<chat::Session> {
+    p.require(SCOPE_CHAT)?;
+    app.query(move |db| chat::create_session(db, req)).await
+}
+
+async fn patch_session(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    Json(req): Json<chat::UpdateSession>,
+) -> ApiResult<chat::Session> {
+    p.require(SCOPE_CHAT)?;
+    app.query(move |db| chat::update_session(db, &id, req))
+        .await
+}
+
+#[derive(Deserialize, Default)]
+struct DeleteSessionQuery {
+    #[serde(default)]
+    abort_active: bool,
+}
+
+async fn delete_session(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    Query(q): Query<DeleteSessionQuery>,
+) -> ApiResult<Value> {
+    p.require(SCOPE_CHAT)?;
+    app.query(move |db| {
+        p.require_live(db, SCOPE_CHAT)?;
+        if q.abort_active {
+            p.require_live(db, SCOPE_ACTIVITY)?;
+        }
+        chat::delete_session(db, &id, q.abort_active)?;
+        Ok(json!({ "deleted": true }))
+    })
+    .await
+}
+
+async fn clear_session(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+) -> ApiResult<chat::Session> {
+    p.require(SCOPE_CHAT)?;
+    app.query(move |db| chat::clear_session(db, &id)).await
+}
+
+#[derive(Deserialize, Default)]
+struct MessagesQuery {
+    #[serde(default)]
+    after_change: i64,
+    limit: Option<i64>,
+}
+
+async fn list_messages(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    Query(q): Query<MessagesQuery>,
+) -> ApiResult<chat::MessagesPage> {
+    p.require(SCOPE_CHAT)?;
+    if q.after_change < 0 {
+        return Err(ApiError::bad_request("after_change must be non-negative"));
+    }
+    let limit = q.limit.unwrap_or(100);
+    app.query(move |db| chat::list_messages(db, &id, q.after_change, limit))
+        .await
+}
+
+async fn send_message(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    Json(req): Json<chat::SendMessageRequest>,
+) -> ApiResult<chat::SendMessageResponse> {
+    p.require(SCOPE_CHAT)?;
+    let llm = app.llm.clone();
+    let sid = id.clone();
+    let (resp, should_generate, model) = app
+        .query_raw(move |db| chat::prepare_send_message(db, &sid, &req, &llm))
+        .await?;
+    if should_generate {
+        chat::spawn_generation(app, p, id, resp.assistant_message.id.clone(), model);
+    }
+    Ok(Json(resp))
+}
+
+async fn abort_message(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Path((session_id, message_id)): Path<(String, String)>,
+) -> ApiResult<chat::Message> {
+    p.require(SCOPE_CHAT)?;
+    let hub = app.hub.clone();
+    app.query(move |db| chat::abort_message_in_db(db, &hub, &session_id, &message_id))
+        .await
+}
+
+// ---------- P2 activities ----------
+
+async fn list_activities(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Query(q): Query<activity::ActivitiesQuery>,
+) -> ApiResult<activity::ActivitiesPage> {
+    p.require(SCOPE_ACTIVITY)?;
+    app.query(move |db| Ok(activity::list_activities(db, &q)?))
+        .await
+}
+
+async fn get_activity(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+) -> ApiResult<activity::ActivityDetail> {
+    p.require(SCOPE_ACTIVITY)?;
+    app.query(move |db| activity::get_activity(db, &id)).await
+}
+
+#[derive(Deserialize)]
+struct ActivityActionBody {
+    request_id: String,
+    action: activity::ActivityAction,
+}
+
+async fn post_activity_action(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    Json(body): Json<ActivityActionBody>,
+) -> ApiResult<activity::ActivityDetail> {
+    p.require(SCOPE_ACTIVITY)?;
+    let detail = app
+        .query_raw(move |db| {
+            p.require_live(db, SCOPE_ACTIVITY)?;
+            activity::perform_action(db, &id, &body.request_id, &body.action, &p)
+        })
+        .await?;
+    app.notify.notify_one();
+    Ok(Json(detail))
+}
+
+// ---------- Router builder ----------
+
+pub(crate) fn build_router(app: App) -> Router {
+    let protected = Router::new()
+        // P1 device & task management
+        .route("/v1/pairing", post(issue))
+        .route("/v1/devices", get(devices))
+        .route("/v1/devices/{id}", delete(revoke))
+        .route("/v1/tasks", get(tasks).post(submit))
+        .route("/v1/tasks/{id}", get(detail).delete(cancel))
+        .route("/v1/tasks/{id}/actions", post(control))
+        // P2 client credential management
+        .route("/v1/clients/pairing", post(issue_client))
+        .route("/v1/clients", get(list_clients))
+        .route("/v1/clients/{id}", delete(revoke_client))
+        // P2 identity & models
+        .route("/v1/identity", get(get_identity).patch(patch_identity))
+        .route("/v1/models", get(get_models))
+        .route("/v1/models/default", patch(patch_default_model))
+        // P2 sessions & messages
+        .route("/v1/sessions", get(list_sessions).post(create_session))
+        .route(
+            "/v1/sessions/{id}",
+            patch(patch_session).delete(delete_session),
+        )
+        .route("/v1/sessions/{id}/clear", post(clear_session))
+        .route(
+            "/v1/sessions/{id}/messages",
+            get(list_messages).post(send_message),
+        )
+        .route(
+            "/v1/sessions/{id}/messages/{message_id}/stream",
+            get(stream_message),
+        )
+        .route(
+            "/v1/sessions/{id}/messages/{message_id}/abort",
+            post(abort_message),
+        )
+        // P2 activities
+        .route("/v1/activities", get(list_activities))
+        .route("/v1/activities/{id}", get(get_activity))
+        .route("/v1/activities/{id}/actions", post(post_activity_action))
+        .route_layer(middleware::from_fn_with_state(
+            app.clone(),
+            authenticate_principal,
+        ));
+
+    protected
+        .route("/v1/pair", post(pair))
+        .route("/v1/clients/pair", post(pair_client))
+        .route(
+            "/v1/sync",
+            post(sync).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .with_state(app)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let token = env::var("WIREYN_ADMIN_TOKEN")?;
@@ -235,34 +682,42 @@ async fn main() -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?
     }
-    let db = Connection::open(path)?;
-    store::init(&db)?;
-    let app = App {
-        db: Arc::new(Mutex::new(db)),
-        secret: Sha256::digest(token).into(),
-    };
-    let router = Router::new()
-        .route("/v1/pairing", post(issue))
-        .route("/v1/devices", get(devices))
-        .route("/v1/devices/{id}", delete(revoke))
-        .route("/v1/tasks", get(tasks).post(submit))
-        .route("/v1/tasks/{id}", get(detail).delete(cancel))
-        .route("/v1/tasks/{id}/actions", post(control))
-        .route_layer(middleware::from_fn_with_state(app.clone(), owner))
-        .route("/v1/pair", post(pair))
-        .route(
-            "/v1/sync",
-            post(sync).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
-        )
-        .with_state(app);
     let port = env::var("WIREYN_PORT")
         .unwrap_or_else(|_| "8787".into())
         .parse::<u16>()?;
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let llm: Arc<dyn LlmBackend> = Arc::new(OpenAiBackend::from_env()?);
+    let mut db = Connection::open(&path)?;
+    // Guard startup recovery against another server using this database on a different port.
+    let mut lock_path = path.canonicalize()?.into_os_string();
+    lock_path.push(".server.lock");
+    let _instance = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    _instance
+        .try_lock()
+        .map_err(|e| anyhow::anyhow!("cannot lock Wireyn database instance: {e}"))?;
+    store::init(&db)?;
+    reconciler::recover(&mut db)?;
+    let db = Arc::new(Mutex::new(db));
+    let notify = Arc::new(Notify::new());
+    let _reconciler = reconciler::spawn_loop(db.clone(), llm.clone(), notify.clone());
+    let app = App {
+        db,
+        secret: Sha256::digest(token).into(),
+        llm,
+        hub: chat::GenerationHub::new(),
+        notify,
+    };
+    let router = build_router(app);
     eprintln!("Wireyn listening on {}", listener.local_addr()?);
     axum::serve(listener, router).await?;
     Ok(())
 }
 
+#[cfg(test)]
+mod p2_tests;
 #[cfg(test)]
 mod tests;

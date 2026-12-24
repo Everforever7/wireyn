@@ -327,6 +327,91 @@ async fn check_workspace(started: &Value, root: &std::path::Path) -> Result<()> 
     Ok(())
 }
 
+fn resolve_codex_bin() -> PathBuf {
+    resolve_codex_bin_from(
+        std::env::var_os("WIREYN_CODEX_BIN").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("APPDATA").as_deref(),
+    )
+}
+
+#[cfg(windows)]
+fn npm_native_codex(dir: &std::path::Path) -> Option<PathBuf> {
+    let (pkg, triple) = if cfg!(target_arch = "aarch64") {
+        ("codex-win32-arm64", "aarch64-pc-windows-msvc")
+    } else {
+        ("codex-win32-x64", "x86_64-pc-windows-msvc")
+    };
+    let nested = dir
+        .join("node_modules")
+        .join("@openai")
+        .join("codex")
+        .join("node_modules")
+        .join("@openai")
+        .join(pkg)
+        .join("vendor")
+        .join(triple)
+        .join("bin")
+        .join("codex.exe");
+    if nested.is_file() {
+        return Some(nested);
+    }
+    let hoisted = dir
+        .join("node_modules")
+        .join("@openai")
+        .join(pkg)
+        .join("vendor")
+        .join(triple)
+        .join("bin")
+        .join("codex.exe");
+    if hoisted.is_file() {
+        return Some(hoisted);
+    }
+    None
+}
+
+fn resolve_codex_bin_from(
+    override_bin: Option<&std::ffi::OsStr>,
+    path_env: Option<&std::ffi::OsStr>,
+    appdata: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    if let Some(raw) = override_bin {
+        let trimmed = raw.to_string_lossy();
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(paths) = path_env {
+            for dir in std::env::split_paths(paths) {
+                let exe = dir.join("codex.exe");
+                if exe.is_file() {
+                    return exe;
+                }
+                let cmd = dir.join("codex.cmd");
+                if cmd.is_file()
+                    && let Some(native) = npm_native_codex(&dir)
+                {
+                    return native;
+                }
+            }
+        }
+        if let Some(appdata) = appdata {
+            let npm_dir = PathBuf::from(appdata).join("npm");
+            if let Some(native) = npm_native_codex(&npm_dir) {
+                return native;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path_env, appdata);
+    }
+    PathBuf::from("codex")
+}
+
 /// Own one app-server process for a single job. Only a confirmed terminal
 /// notification yields Finished. The caller records an unknown result on error.
 pub async fn run(
@@ -343,7 +428,7 @@ pub async fn run(
         !actions.is_closed() && !events.is_closed(),
         "node disconnected"
     );
-    let mut child = Process::new("codex")
+    let mut child = Process::new(resolve_codex_bin())
         .arg("app-server")
         // Never pass Wireyn credentials to the model's tools.
         .env_remove("WIREYN_ADMIN_TOKEN")
@@ -428,4 +513,71 @@ pub async fn run(
     }
     turn.events.send(result?).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn override_bin_takes_precedence() {
+        let got = resolve_codex_bin_from(
+            Some(std::ffi::OsStr::new("  C:\\custom\\codex.exe  ")),
+            None,
+            None,
+        );
+        assert_eq!(got, PathBuf::from("C:\\custom\\codex.exe"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_npm_nested_and_hoisted_native_codex() {
+        let root = std::env::temp_dir().join(format!("wireyn-codex-test-{}", Uuid::new_v4()));
+        let npm_dir = root.join("npm");
+        let (pkg, triple) = if cfg!(target_arch = "aarch64") {
+            ("codex-win32-arm64", "aarch64-pc-windows-msvc")
+        } else {
+            ("codex-win32-x64", "x86_64-pc-windows-msvc")
+        };
+        let nested_exe = npm_dir
+            .join("node_modules")
+            .join("@openai")
+            .join("codex")
+            .join("node_modules")
+            .join("@openai")
+            .join(pkg)
+            .join("vendor")
+            .join(triple)
+            .join("bin")
+            .join("codex.exe");
+        std::fs::create_dir_all(nested_exe.parent().unwrap()).unwrap();
+        std::fs::write(&npm_dir.join("codex.cmd"), b"@echo off\n").unwrap();
+        std::fs::write(&nested_exe, b"stub").unwrap();
+
+        let path_env = std::env::join_paths([&npm_dir]).unwrap();
+        assert_eq!(
+            resolve_codex_bin_from(None, Some(&path_env), None),
+            nested_exe
+        );
+
+        // Hoisted layout fallback via APPDATA/npm when PATH does not contain it.
+        std::fs::remove_file(&nested_exe).unwrap();
+        let hoisted_exe = npm_dir
+            .join("node_modules")
+            .join("@openai")
+            .join(pkg)
+            .join("vendor")
+            .join(triple)
+            .join("bin")
+            .join("codex.exe");
+        std::fs::create_dir_all(hoisted_exe.parent().unwrap()).unwrap();
+        std::fs::write(&hoisted_exe, b"stub").unwrap();
+
+        assert_eq!(
+            resolve_codex_bin_from(None, None, Some(root.as_os_str())),
+            hoisted_exe
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

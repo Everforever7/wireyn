@@ -48,6 +48,7 @@ cargo run --locked -p wireyn-node
 | WIREYN_ROOT | 节点必填，已有项目目录 |
 | WIREYN_NODE_DB | data/node.sqlite，一个数据库只允许一个节点进程 |
 | WIREYN_SERVER | http://127.0.0.1:8787，跨机时使用 HTTPS，地址不要附加 /v1 |
+| WIREYN_CODEX_BIN | 可选，显式指定 `codex.exe` 路径；未设置时 Windows 自动查找 `PATH` 中的 `codex.exe` 或 npm 全局安装的原生 `codex.exe` |
 
 远程部署需另行配置 HTTPS 反向代理或安全隧道，不要公开数据库、控制套接字或原始 App Server。当前客户端使用完整所有者凭据，尚无独立移动端权限分级。
 
