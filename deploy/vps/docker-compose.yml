@@ -5,7 +5,7 @@ services:
     build:
       context: ../..
       dockerfile: Dockerfile
-    image: wireyn-server:local
+    image: ${WIREYN_IMAGE:-ghcr.io/everforever7/wireyn-server:latest}
     container_name: wireyn-server
     restart: unless-stopped
     init: true

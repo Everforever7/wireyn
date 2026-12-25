@@ -235,6 +235,25 @@ WIREYN_DATA_VOLUME=vps_wireyn-data-restore-YYYYMMDDTHHMMSSZ
 
 ## 7. 升级
 
+推荐直接拉取 GitHub Actions 构建好的 GHCR 预构建镜像（秒级切换，无需在 VPS 上编译 Rust）：
+
+```bash
+docker compose \
+  --env-file deploy/vps/.env \
+  -f deploy/vps/docker-compose.yml \
+  pull
+
+docker compose \
+  --env-file deploy/vps/.env \
+  -f deploy/vps/docker-compose.yml \
+  up -d --no-build
+
+WIREYN_HOST_PORT="$(sed -n 's/^WIREYN_HOST_PORT=//p' deploy/vps/.env)"
+curl -fsS "http://127.0.0.1:${WIREYN_HOST_PORT}/healthz"
+```
+
+如需在 VPS 本地从源码构建，仍可使用：
+
 ```bash
 git pull
 
@@ -242,9 +261,6 @@ docker compose \
   --env-file deploy/vps/.env \
   -f deploy/vps/docker-compose.yml \
   up -d --build
-
-WIREYN_HOST_PORT="$(sed -n 's/^WIREYN_HOST_PORT=//p' deploy/vps/.env)"
-curl -fsS "http://127.0.0.1:${WIREYN_HOST_PORT}/healthz"
 ```
 
 升级前先核对现有数据卷并执行一致性备份。未设置 `WIREYN_DATA_VOLUME` 时使用原默认卷 `vps_wireyn-data`。如果此前使用过自定义 Compose 项目名，请在升级前将实际卷名填入该变量，以免启动空库。

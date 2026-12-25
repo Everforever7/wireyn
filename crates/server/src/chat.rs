@@ -1353,7 +1353,7 @@ fn explicit_target_only() -> anyhow::Result<()> {
     let mut db = Connection::open_in_memory()?;
     crate::auth::init(&db)?;
     let code = crate::auth::issue(&db)?;
-    let (id, _) = crate::auth::pair(&mut db, &code, "Legion")?;
+    let (id, _) = crate::auth::pair(&mut db, &code, "Desktop PC")?;
     for missing in [None, Some(" ")] {
         assert_eq!(
             resolve_target_device(&db, missing).unwrap_err()["error"],

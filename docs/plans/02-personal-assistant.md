@@ -81,7 +81,7 @@
 
 ## 当前实现与验证记录
 
-- **P2A / P2C 后端与 SDK**　早期联调记录覆盖 `wireyn-server`、Magpie（`mistral/deepseek-v4-1-flash-1017`）、`wireyn-node` 与 `codex-cli 0.180.0`。该记录不覆盖后续新增的项目会话功能。
+- **P2A / P2C 后端与 SDK**　早期联调记录覆盖 `wireyn-server`、本地 OpenAI 兼容模型接口、`wireyn-node` 与 `codex-cli 0.180.0`。该记录不覆盖后续新增的项目会话功能。
 - **P2B 移动端（`apps/mobile`）**：基于 Expo SDK 58 + React Native + `@wireyn/client`（新增可注入 `fetch` 以支持 `expo/fetch` SSE），包含配对引导、角色设定、极简主对话与侧边栏、临时会话横幅与清理确认、模型选择与不可用提示、两行式活动列表、活动详情与按权限/时效控制的审批面板、按 `devices:manage` 分权的设备管理、浅/深/系统主题、隐私安全本地通知与深链。
 - **稳定性修正前的检查记录**：`npm run typecheck`（`packages/client` + `apps/mobile` 均通过）、`npm run test:client`（9/9 通过）、`npm run test:mobile`（6/6 通过）、`expo config --type public`（通过）、`cargo test --locked`（21/21 通过）。
 - **P2B 稳定性修正**　草稿与流式回复按会话隔离。前台每 6 秒补拉活动和当前会话，只有完整处理的消息页推进同步游标。服务端拒绝缺少具体参数的允许请求，并按取消请求 ID 去重。首次配对沿用已有身份，收到 401 后退出并清理本地状态。此处记录的是当时移动应用 Web 运行形态的凭据策略。独立桌面 Web 的可选记住策略见 [VPS 说明](../../deploy/vps/README.md)。
