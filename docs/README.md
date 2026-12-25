@@ -7,6 +7,7 @@
 | [移动端交互](architecture/mobile.md) | 用户在哪里聊天、查看进展或处理审批？ |
 | [会话与目标](architecture/conversation.md) | 同一目标如何持续推进并按需汇报？ |
 | [系统架构](architecture/README.md) | 主控、客户端、设备节点和外部 Agent 怎样协作？ |
+| [设备与权限](architecture/devices.md) | 如何接入无头节点、调整在线设备权限和处理运行中的任务？ |
 | [记忆与上下文](architecture/context.md) | 如何跨场景回忆、保护隐私、维持稳定人格？ |
 | [任务与会话](architecture/execution.md) | 如何分配控制权、处理审批、断线恢复？ |
 | [分阶段计划](plans/README.md) | 各阶段交付什么，如何判断完成？ |
