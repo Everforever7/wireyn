@@ -156,6 +156,34 @@ export type ModelsResponse = {
   models: ModelInfo[];
 };
 
+export type ModelConfigResponse = {
+  source: "db" | "env";
+  configured: boolean;
+  base_url: string | null;
+  has_api_key: boolean;
+  default_model: string | null;
+  models: ModelInfo[];
+};
+
+export type UpdateModelConfigRequest = {
+  base_url?: string | null;
+  api_key?: string | null;
+  clear_api_key?: boolean;
+  models: string[];
+  default_model?: string | null;
+};
+
+export type ProbeModelsRequest = {
+  base_url: string;
+  api_key?: string | null;
+  use_saved_key?: boolean;
+};
+
+export type ProbeModelsResponse = {
+  ok: boolean;
+  models: ModelInfo[];
+};
+
 export type SessionMode = "normal" | "temporary";
 
 export type Session = {
@@ -616,6 +644,11 @@ export function createClient(base: string, token: string, options: CreateClientO
     models: () => request<ModelsResponse>("/models"),
     setDefaultModel: (model: string) =>
       request<{ default_model: string }>("/models/default", "PATCH", { model }),
+    modelConfig: () => request<ModelConfigResponse>("/models/config"),
+    updateModelConfig: (input: UpdateModelConfigRequest) =>
+      request<ModelConfigResponse>("/models/config", "PUT", input),
+    probeModels: (input: ProbeModelsRequest) =>
+      request<ProbeModelsResponse>("/models/probe", "POST", input),
 
     // P2 sessions
     sessions: (params?: { mode?: SessionMode; include_archived?: boolean; q?: string }) =>

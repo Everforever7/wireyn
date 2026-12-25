@@ -539,6 +539,132 @@ async fn patch_default_model(
     Ok(Json(json!({ "default_model": target })))
 }
 
+async fn get_model_config(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<Value> {
+    p.require(SCOPE_CLIENTS_MANAGE)?;
+    let db_override = app
+        .query_raw(move |db| {
+            p.require_live(db, SCOPE_CLIENTS_MANAGE)?;
+            store::get_meta(db, "default_model").map_err(ApiError::from)
+        })
+        .await?;
+    Ok(Json(app.llm.config().public_config(db_override.as_deref())))
+}
+
+#[derive(Deserialize)]
+struct UpdateModelConfigBody {
+    base_url: Option<String>,
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_api_key: bool,
+    #[serde(default)]
+    models: Vec<String>,
+    default_model: Option<String>,
+}
+
+async fn put_model_config(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Json(body): Json<UpdateModelConfigBody>,
+) -> ApiResult<Value> {
+    p.require(SCOPE_CLIENTS_MANAGE)?;
+    let base_url = match body.base_url.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => Some(llm::validate_base_url(raw)?),
+        _ => None,
+    };
+    let default_model = body
+        .default_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let models = llm::normalize_model_ids(body.models, default_model.as_deref());
+    let effective_default = default_model.or_else(|| models.first().cloned());
+
+    let current = app.llm.config().to_stored();
+    let api_key = if body.clear_api_key {
+        None
+    } else if let Some(k) = body
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(k.to_owned())
+    } else {
+        current.api_key
+    };
+
+    let stored = llm::StoredLlmConfig {
+        base_url,
+        api_key,
+        models,
+        default_model: effective_default.clone(),
+    };
+    let next_cfg = llm::LlmConfig::from_stored(&stored);
+    let stored_json = serde_json::to_string(&stored).map_err(ApiError::internal)?;
+    let default_for_db = effective_default.clone();
+    let next_available = next_cfg.available_ids();
+    let response_cfg = next_cfg.clone();
+
+    app.query_raw(move |db| {
+        p.require_live(db, SCOPE_CLIENTS_MANAGE)?;
+        store::set_meta(db, llm::LLM_CONFIG_META_KEY, &stored_json).map_err(ApiError::from)?;
+        if let Some(ref def) = default_for_db
+            && next_available.iter().any(|id| id == def)
+        {
+            store::set_meta(db, "default_model", def).map_err(ApiError::from)?;
+        } else {
+            db.execute("DELETE FROM meta WHERE key = 'default_model'", [])
+                .map_err(ApiError::internal)?;
+        }
+        Ok(())
+    })
+    .await?;
+
+    app.llm.update_config(next_cfg);
+    Ok(Json(response_cfg.public_config(effective_default.as_deref())))
+}
+
+#[derive(Deserialize)]
+struct ProbeModelsBody {
+    base_url: String,
+    api_key: Option<String>,
+    use_saved_key: Option<bool>,
+}
+
+async fn probe_models(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+    Json(body): Json<ProbeModelsBody>,
+) -> ApiResult<Value> {
+    p.require(SCOPE_CLIENTS_MANAGE)?;
+    app.query_raw(move |db| p.require_live(db, SCOPE_CLIENTS_MANAGE))
+        .await?;
+    let normalized = llm::validate_base_url(&body.base_url)?;
+    let api_key = body
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            if body.use_saved_key.unwrap_or(true) {
+                app.llm.config().api_key_for_same_origin(&normalized)
+            } else {
+                None
+            }
+        });
+    let models = app
+        .llm
+        .probe_models(normalized, api_key)
+        .await
+        .map_err(|e| ApiError::service_unavailable("llm_probe_failed", format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true, "models": models })))
+}
+
 // ---------- P2 sessions & messages ----------
 
 async fn list_sessions(
@@ -746,6 +872,11 @@ pub(crate) fn build_router_with_web(app: App, web: Option<web::WebAssets>) -> Ro
         .route("/v1/identity", get(get_identity).patch(patch_identity))
         .route("/v1/models", get(get_models))
         .route("/v1/models/default", patch(patch_default_model))
+        .route(
+            "/v1/models/config",
+            get(get_model_config).put(put_model_config),
+        )
+        .route("/v1/models/probe", post(probe_models))
         // P2 sessions & messages
         .route("/v1/sessions", get(list_sessions).post(create_session))
         .route(
@@ -817,7 +948,6 @@ async fn main() -> anyhow::Result<()> {
         .parse::<u16>()?;
     let bind = resolve_bind_addr(env::var("WIREYN_BIND").ok().as_deref())?;
     let listener = tokio::net::TcpListener::bind((bind, port)).await?;
-    let llm: Arc<dyn LlmBackend> = Arc::new(OpenAiBackend::from_env()?);
     let mut db = Connection::open(&path)?;
     // Guard startup recovery against another server using this database on a different port.
     let mut lock_path = path.canonicalize()?.into_os_string();
@@ -832,6 +962,9 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("cannot lock Wireyn database instance: {e}"))?;
     store::init(&db)?;
     reconciler::recover(&mut db)?;
+    let llm: Arc<dyn LlmBackend> = Arc::new(OpenAiBackend::new(llm::LlmConfig::load_from_db_or_env(
+        &db,
+    ))?);
     let db = Arc::new(Mutex::new(db));
     let notify = Arc::new(Notify::new());
     let _reconciler = reconciler::spawn_loop(db.clone(), llm.clone(), notify.clone());

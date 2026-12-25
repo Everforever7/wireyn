@@ -23,10 +23,14 @@ import {
   type ExternalThreadDetail,
   type Identity,
   type Message,
+  type ModelConfigResponse,
   type ModelsResponse,
+  type ProbeModelsRequest,
+  type ProbeModelsResponse,
   type ResumeThreadRequest,
   type Session,
   type SessionMode,
+  type UpdateModelConfigRequest,
   type WireynClient,
   type WireynEvent,
 } from "@wireyn/client";
@@ -56,6 +60,7 @@ type WireynContextValue = {
   isDemo: boolean;
   identity: Identity | null;
   models: ModelsResponse | null;
+  modelConfig: ModelConfigResponse | null;
   devices: Device[];
   devicesFresh: boolean;
   devicesSyncedAt: number | null;
@@ -99,6 +104,9 @@ type WireynContextValue = {
   refreshAll: () => Promise<void>;
   refreshDevices: () => Promise<void>;
   refreshClients: () => Promise<void>;
+  refreshModelConfig: () => Promise<void>;
+  saveModelConfig: (input: UpdateModelConfigRequest) => Promise<ModelConfigResponse>;
+  probeModelConfig: (input: ProbeModelsRequest) => Promise<ProbeModelsResponse>;
   refreshActivities: () => Promise<ActivitySummary[]>;
   selectSession: (id: string) => Promise<void>;
   createSession: (mode: SessionMode, title?: string) => Promise<Session>;
@@ -239,6 +247,7 @@ function ConnectionProvider({ connection, authExpiredNotice, changeConnection, c
   const bridge = useMemo(() => getPlatformBridge(), []);
   const [identity, setIdentity] = useState<Identity | null>(null);
   const [models, setModels] = useState<ModelsResponse | null>(null);
+  const [modelConfig, setModelConfig] = useState<ModelConfigResponse | null>(null);
   const deviceRequest = useRef(0);
   const [devicesFresh, setDevicesFresh] = useState(false);
   const [devicesSyncedAt, setDevicesSyncedAt] = useState<number | null>(null);
@@ -437,11 +446,88 @@ function ConnectionProvider({ connection, authExpiredNotice, changeConnection, c
     if (!client || !hasScope("clients:manage")) return;
     try {
       const list = await client.clients();
-      setClients(list);
+      if (client === clientRef.current) setClients(list);
     } catch (err) {
       handleApiError(err, true);
     }
   }, [connection?.mode, handleApiError, hasScope]);
+
+  const refreshModelConfig = useCallback(async () => {
+    if (connection?.mode === "demo") return;
+    const client = clientRef.current;
+    if (!client || !hasScope("clients:manage")) return;
+    try {
+      const cfg = await client.modelConfig();
+      if (client === clientRef.current) setModelConfig(cfg);
+    } catch (err) {
+      handleApiError(err, true);
+    }
+  }, [connection?.mode, handleApiError, hasScope]);
+
+  const saveModelConfig = useCallback(
+    async (input: UpdateModelConfigRequest): Promise<ModelConfigResponse> => {
+      if (connection?.mode === "demo") {
+        const nextModels = input.models
+          .map((id) => id.trim())
+          .filter((id, i, arr) => id && arr.indexOf(id) === i)
+          .map((id) => ({
+            id,
+            label: id,
+            provider: "openai-compatible",
+            supports_streaming: true,
+            supports_tools: true,
+            available: Boolean(input.base_url?.trim()),
+          }));
+        const next: ModelConfigResponse = {
+          source: "db",
+          configured: Boolean(input.base_url?.trim()) && nextModels.length > 0,
+          base_url: input.base_url?.trim() || null,
+          has_api_key: input.clear_api_key
+            ? false
+            : Boolean(input.api_key?.trim() || modelConfig?.has_api_key),
+          default_model: input.default_model?.trim() || nextModels[0]?.id || null,
+          models: nextModels,
+        };
+        setModelConfig(next);
+        setModels({
+          configured: next.configured,
+          default_model: next.default_model,
+          models: next.models,
+        });
+        setNoticeBanner("模型配置已保存（演示模式）");
+        return next;
+      }
+      const client = clientRef.current;
+      if (!client) throw new Error("尚未连接服务端");
+      const saved = await client.updateModelConfig(input);
+      if (client === clientRef.current) {
+        setModelConfig(saved);
+        setModels({
+          configured: saved.configured,
+          default_model: saved.default_model,
+          models: saved.models,
+        });
+        setNoticeBanner("模型配置已保存并立即生效");
+      }
+      return saved;
+    },
+    [connection?.mode, modelConfig?.has_api_key],
+  );
+
+  const probeModelConfig = useCallback(
+    async (input: ProbeModelsRequest): Promise<ProbeModelsResponse> => {
+      if (connection?.mode === "demo") {
+        return {
+          ok: true,
+          models: (models?.models ?? []).map((m) => ({ ...m, available: true })),
+        };
+      }
+      const client = clientRef.current;
+      if (!client) throw new Error("尚未连接服务端");
+      return client.probeModels(input);
+    },
+    [connection?.mode, models?.models],
+  );
 
   const discardSession = useCallback((id: string) => {
     msgSyncRef.current.invalidate(id);
@@ -489,7 +575,12 @@ function ConnectionProvider({ connection, authExpiredNotice, changeConnection, c
   const refreshAll = useCallback(async () => {
     const client = clientRef.current;
     if (!client) return;
-    const tasks: Promise<unknown>[] = [refreshActivities(), refreshDevices(), refreshClients()];
+    const tasks: Promise<unknown>[] = [
+      refreshActivities(),
+      refreshDevices(),
+      refreshClients(),
+      refreshModelConfig(),
+    ];
     if (hasScope("chat")) {
       tasks.push(syncSessions(), client.identity().then(setIdentity), client.models().then(setModels));
     }
@@ -498,7 +589,15 @@ function ConnectionProvider({ connection, authExpiredNotice, changeConnection, c
     } catch (err) {
       if (client === clientRef.current) handleApiError(err);
     }
-  }, [handleApiError, hasScope, syncSessions, refreshActivities, refreshDevices, refreshClients]);
+  }, [
+    handleApiError,
+    hasScope,
+    syncSessions,
+    refreshActivities,
+    refreshDevices,
+    refreshClients,
+    refreshModelConfig,
+  ]);
 
   useEffect(() => {
     if (!connection) return;
@@ -1158,6 +1257,7 @@ function ConnectionProvider({ connection, authExpiredNotice, changeConnection, c
       isDemo,
       identity,
       models,
+      modelConfig,
       devices,
       devicesFresh,
       devicesSyncedAt,
@@ -1186,6 +1286,9 @@ function ConnectionProvider({ connection, authExpiredNotice, changeConnection, c
       refreshAll,
       refreshDevices,
       refreshClients,
+      refreshModelConfig,
+      saveModelConfig,
+      probeModelConfig,
       refreshActivities,
       selectSession,
       createSession,
@@ -1215,6 +1318,7 @@ function ConnectionProvider({ connection, authExpiredNotice, changeConnection, c
       isDemo,
       identity,
       models,
+      modelConfig,
       devices,
       devicesFresh,
       devicesSyncedAt,
@@ -1240,6 +1344,9 @@ function ConnectionProvider({ connection, authExpiredNotice, changeConnection, c
       refreshAll,
       refreshDevices,
       refreshClients,
+      refreshModelConfig,
+      saveModelConfig,
+      probeModelConfig,
       refreshActivities,
       selectSession,
       createSession,

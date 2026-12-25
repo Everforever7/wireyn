@@ -29,7 +29,9 @@ openssl rand -hex 32
 
 只把生成的值写入 VPS 本机 `deploy/vps/.env`，不要放进聊天记录、工单、浏览器或公开仓库。
 
-配置模型服务时，`WIREYN_LLM_DEFAULT_MODEL` 和 `WIREYN_LLM_MODELS` 都填写兼容接口接受的模型 ID。多个模型使用逗号分隔：
+`WIREYN_LLM_*` 在 `.env` 中均为可选项，可以直接留空启动。登录 Web 界面后，拥有 `clients:manage` 权限的客户端可在「设置 → 模型服务」里直接填写 Base URL、API Key（只写不回显）并拉取模型列表，保存即生效并持久化到 SQLite，无需重启容器。
+
+如果仍希望通过 `.env` 预置默认配置，`WIREYN_LLM_DEFAULT_MODEL` 和 `WIREYN_LLM_MODELS` 都填写兼容接口接受的模型 ID。多个模型使用逗号分隔：
 
 ```dotenv
 WIREYN_LLM_DEFAULT_MODEL=model-id

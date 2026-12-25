@@ -1,12 +1,15 @@
-use std::{collections::BTreeMap, env, future::Future, pin::Pin, time::Duration};
+use std::{collections::BTreeMap, env, future::Future, pin::Pin, sync::RwLock, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::Client;
+use reqwest::{Client, Url};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
 use crate::error::ApiError;
+
+pub const LLM_CONFIG_META_KEY: &str = "llm_config";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelInfo {
@@ -18,18 +21,69 @@ pub struct ModelInfo {
     pub available: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredLlmConfig {
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub models: Vec<String>,
+    pub default_model: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct LlmConfig {
+    pub source: String,
     pub base_url: Option<String>,
     api_key: Option<String>,
     pub models: Vec<ModelInfo>,
     pub env_default: Option<String>,
 }
 
+pub fn validate_base_url(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let url = Url::parse(trimmed)
+        .map_err(|e| ApiError::bad_request(format!("invalid LLM base_url: {e}")))?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err(ApiError::bad_request(
+            "LLM base_url must use http or https",
+        ));
+    }
+    if url.host_str().is_none() {
+        return Err(ApiError::bad_request("LLM base_url must include a host"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ApiError::bad_request(
+            "LLM base_url must not contain embedded credentials",
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(ApiError::bad_request(
+            "LLM base_url must not contain query or fragment",
+        ));
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+pub fn normalize_model_ids(raw_models: Vec<String>, default_model: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw_models {
+        let id = item.trim();
+        if !id.is_empty() && !out.iter().any(|existing: &String| existing == id) {
+            out.push(id.to_owned());
+        }
+    }
+    if let Some(def) = default_model.map(str::trim).filter(|s| !s.is_empty())
+        && !out.iter().any(|existing| existing == def)
+    {
+        out.insert(0, def.to_owned());
+    }
+    out
+}
+
 impl LlmConfig {
     #[cfg(test)]
     pub fn mock(models: Vec<ModelInfo>, default_model: Option<&str>) -> Self {
         Self {
+            source: "env".to_owned(),
             base_url: Some("https://mock.local/v1".to_owned()),
             api_key: None,
             models,
@@ -53,11 +107,93 @@ impl LlmConfig {
         let raw_models = env::var("WIREYN_LLM_MODELS").unwrap_or_default();
         let models = parse_models(&raw_models, env_default.as_deref(), base_url.is_some());
         Self {
+            source: "env".to_owned(),
             base_url,
             api_key,
             models,
             env_default,
         }
+    }
+
+    pub fn from_stored(stored: &StoredLlmConfig) -> Self {
+        let base_url = stored
+            .base_url
+            .as_deref()
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty());
+        let api_key = stored
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let default_model = stored
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let ids = normalize_model_ids(stored.models.clone(), default_model.as_deref());
+        let has_base = base_url.is_some();
+        let models = ids
+            .into_iter()
+            .map(|id| ModelInfo {
+                label: id.clone(),
+                id,
+                provider: "openai-compatible".to_owned(),
+                supports_streaming: true,
+                supports_tools: true,
+                available: has_base,
+            })
+            .collect();
+        Self {
+            source: "db".to_owned(),
+            base_url,
+            api_key,
+            models,
+            env_default: default_model,
+        }
+    }
+
+    pub fn load_from_db_or_env(db: &Connection) -> Self {
+        if let Ok(Some(raw)) = crate::store::get_meta(db, LLM_CONFIG_META_KEY)
+            && let Ok(stored) = serde_json::from_str::<StoredLlmConfig>(&raw)
+        {
+            return Self::from_stored(&stored);
+        }
+        Self::from_env()
+    }
+
+    pub fn to_stored(&self) -> StoredLlmConfig {
+        StoredLlmConfig {
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            models: self.models.iter().map(|m| m.id.clone()).collect(),
+            default_model: self.env_default.clone(),
+        }
+    }
+
+    pub fn has_api_key(&self) -> bool {
+        self.api_key.is_some()
+    }
+
+    pub fn api_key_for_same_origin(&self, normalized_base_url: &str) -> Option<String> {
+        if self.base_url.as_deref() == Some(normalized_base_url) {
+            self.api_key.clone()
+        } else {
+            None
+        }
+    }
+
+    pub fn public_config(&self, db_default_override: Option<&str>) -> Value {
+        json!({
+            "source": self.source,
+            "configured": self.is_configured(),
+            "base_url": self.base_url,
+            "has_api_key": self.has_api_key(),
+            "default_model": self.default_model(db_default_override),
+            "models": self.models,
+        })
     }
 
     pub fn is_configured(&self) -> bool {
@@ -279,7 +415,17 @@ pub enum GoalDecision {
 }
 
 pub trait LlmBackend: Send + Sync {
-    fn config(&self) -> &LlmConfig;
+    fn config(&self) -> LlmConfig;
+
+    fn update_config(&self, _next: LlmConfig) {}
+
+    fn probe_models(
+        &self,
+        _base_url: String,
+        _api_key: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ModelInfo>>> + Send + '_>> {
+        Box::pin(async { bail!("model probing unsupported") })
+    }
 
     fn stream_chat(
         &self,
@@ -295,8 +441,44 @@ pub trait LlmBackend: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<GoalDecision>> + Send + '_>>;
 }
 
+pub fn parse_probe_models_payload(val: &Value) -> Result<Vec<ModelInfo>> {
+    let items = if let Some(arr) = val.get("data").and_then(Value::as_array) {
+        arr
+    } else if let Some(arr) = val.as_array() {
+        arr
+    } else {
+        bail!("unexpected /models response format");
+    };
+    let mut ids = Vec::new();
+    for entry in items {
+        let Some(id) = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !ids.iter().any(|x: &String| x == id) {
+            ids.push(id.to_owned());
+        }
+    }
+    ids.sort();
+    Ok(ids
+        .into_iter()
+        .map(|id| ModelInfo {
+            label: id.clone(),
+            id,
+            provider: "openai-compatible".to_owned(),
+            supports_streaming: true,
+            supports_tools: true,
+            available: true,
+        })
+        .collect())
+}
+
 pub struct OpenAiBackend {
-    config: LlmConfig,
+    config: RwLock<LlmConfig>,
     client: Client,
 }
 
@@ -308,11 +490,10 @@ impl OpenAiBackend {
             .timeout(Duration::from_secs(300))
             .build()
             .context("build LLM HTTP client")?;
-        Ok(Self { config, client })
-    }
-
-    pub fn from_env() -> Result<Self> {
-        Self::new(LlmConfig::from_env())
+        Ok(Self {
+            config: RwLock::new(config),
+            client,
+        })
     }
 }
 
@@ -466,8 +647,8 @@ impl OpenAiBackend {
         chunk_tx: Option<mpsc::Sender<String>>,
         mut abort_rx: watch::Receiver<bool>,
     ) -> Result<LlmCompletion> {
-        let base = self
-            .config
+        let cfg = self.config();
+        let base = cfg
             .base_url
             .as_deref()
             .context("WIREYN_LLM_BASE_URL is not configured")?;
@@ -481,7 +662,7 @@ impl OpenAiBackend {
             body["tools"] = Value::Array(request.tools);
         }
         let mut req = self.client.post(&url).json(&body);
-        if let Some(key) = &self.config.api_key {
+        if let Some(key) = &cfg.api_key {
             req = req.bearer_auth(key);
         }
         let mut resp = tokio::select! {
@@ -556,8 +737,38 @@ fn evaluation_decision(result: Result<LlmCompletion>) -> GoalDecision {
 }
 
 impl LlmBackend for OpenAiBackend {
-    fn config(&self) -> &LlmConfig {
-        &self.config
+    fn config(&self) -> LlmConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn update_config(&self, next: LlmConfig) {
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = next;
+    }
+
+    fn probe_models(
+        &self,
+        base_url: String,
+        api_key: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ModelInfo>>> + Send + '_>> {
+        Box::pin(async move {
+            let url = format!("{}/models", base_url.trim_end_matches('/'));
+            let mut req = self.client.get(&url).timeout(Duration::from_secs(15));
+            if let Some(key) = api_key.as_deref().filter(|s| !s.is_empty()) {
+                req = req.bearer_auth(key);
+            }
+            let resp = req.send().await.context("send /models probe request")?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_body = resp.text().await.unwrap_or_default();
+                let snippet: String = err_body.chars().take(240).collect();
+                bail!("upstream /models returned HTTP {status}: {snippet}");
+            }
+            let payload: Value = resp.json().await.context("parse /models JSON response")?;
+            parse_probe_models_payload(&payload)
+        })
     }
 
     fn stream_chat(
@@ -813,5 +1024,38 @@ mod tests {
         ] {
             assert!(parse_goal_decision(raw).is_err());
         }
+    }
+
+    #[test]
+    fn validates_base_url_and_parses_probe_models() -> Result<()> {
+        assert_eq!(
+            validate_base_url(" https://api.example.com/v1/ ").unwrap(),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(
+            validate_base_url("http://host.docker.internal:8080/v1").unwrap(),
+            "http://host.docker.internal:8080/v1"
+        );
+        for bad in [
+            "",
+            "ftp://api.example.com/v1",
+            "https://user:pass@api.example.com/v1",
+            "https://api.example.com/v1?key=1",
+            "https://api.example.com/v1#frag",
+        ] {
+            assert!(validate_base_url(bad).is_err(), "expected err for {bad}");
+        }
+        let parsed = parse_probe_models_payload(&json!({
+            "data": [
+                { "id": "b-model" },
+                { "id": "a-model" },
+                { "id": "a-model" },
+                { "id": " " }
+            ]
+        }))?;
+        let ids: Vec<&str> = parsed.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["a-model", "b-model"]);
+        assert!(parse_probe_models_payload(&json!({"unexpected": true})).is_err());
+        Ok(())
     }
 }

@@ -26,6 +26,7 @@ export function SettingsView({ onOpenMenu }: SettingsViewProps) {
     isDemo,
     identity,
     models,
+    modelConfig,
     devices,
     devicesFresh,
     devicesSyncedAt,
@@ -34,6 +35,8 @@ export function SettingsView({ onOpenMenu }: SettingsViewProps) {
     hasScope,
     updateIdentity,
     setDefaultModel,
+    saveModelConfig,
+    probeModelConfig,
     refreshDevices,
     refreshClients,
     issueNodePairingCode,
@@ -48,6 +51,16 @@ export function SettingsView({ onOpenMenu }: SettingsViewProps) {
   const [name, setName] = useState(identity?.name ?? "Wireyn");
   const [persona, setPersona] = useState(identity?.persona ?? "");
   const [savingIdentity, setSavingIdentity] = useState(false);
+
+  const [llmBaseUrl, setLlmBaseUrl] = useState("");
+  const [llmApiKey, setLlmApiKey] = useState("");
+  const [clearLlmKey, setClearLlmKey] = useState(false);
+  const [llmModelsText, setLlmModelsText] = useState("");
+  const [llmDefaultModel, setLlmDefaultModel] = useState("");
+  const [savingLlm, setSavingLlm] = useState(false);
+  const [probingLlm, setProbingLlm] = useState(false);
+  const [probedModels, setProbedModels] = useState<string[]>([]);
+  const [probeMessage, setProbeMessage] = useState<string | null>(null);
 
   const [nodeQr, setNodeQr] = useState<{ code: string; expiresAt: number } | null>(null);
   const [clientQr, setClientQr] = useState<{
@@ -67,6 +80,85 @@ export function SettingsView({ onOpenMenu }: SettingsViewProps) {
       setPersona(identity.persona);
     }
   }, [identity?.name, identity?.persona]);
+
+  useEffect(() => {
+    if (!modelConfig) return;
+    setLlmBaseUrl(modelConfig.base_url ?? "");
+    setLlmModelsText(modelConfig.models.map((m) => m.id).join("\n"));
+    setLlmDefaultModel(modelConfig.default_model ?? "");
+    setClearLlmKey(false);
+  }, [modelConfig]);
+
+  const parseModelIdsInput = (text: string): string[] => {
+    const out: string[] = [];
+    for (const part of text.split(/[\r\n,]+/)) {
+      const id = part.trim();
+      if (id && !out.includes(id)) out.push(id);
+    }
+    return out;
+  };
+
+  const toggleProbedModel = (id: string) => {
+    const current = parseModelIdsInput(llmModelsText);
+    const next = current.includes(id)
+      ? current.filter((x) => x !== id)
+      : [...current, id];
+    setLlmModelsText(next.join("\n"));
+    if (!llmDefaultModel && next.length > 0) setLlmDefaultModel(next[0]);
+  };
+
+  const handleProbeLlm = async () => {
+    if (!llmBaseUrl.trim()) {
+      setLocalError("请先填写 API Base URL");
+      return;
+    }
+    setProbingLlm(true);
+    setLocalError(null);
+    setProbeMessage(null);
+    try {
+      const res = await probeModelConfig({
+        base_url: llmBaseUrl.trim(),
+        api_key: llmApiKey.trim() || undefined,
+        use_saved_key: !clearLlmKey,
+      });
+      const ids = res.models.map((m) => m.id);
+      setProbedModels(ids);
+      setProbeMessage(`连接成功，获取到 ${ids.length} 个模型`);
+      if (!llmModelsText.trim() && ids.length > 0) {
+        setLlmModelsText(ids.slice(0, 5).join("\n"));
+        if (!llmDefaultModel) setLlmDefaultModel(ids[0]);
+      }
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProbingLlm(false);
+    }
+  };
+
+  const handleSaveLlm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingLlm(true);
+    setLocalError(null);
+    try {
+      const modelIds = parseModelIdsInput(llmModelsText);
+      const saved = await saveModelConfig({
+        base_url: llmBaseUrl.trim() || null,
+        api_key: llmApiKey.trim() || undefined,
+        clear_api_key: clearLlmKey,
+        models: modelIds,
+        default_model: llmDefaultModel.trim() || modelIds[0] || null,
+      });
+      setLlmApiKey("");
+      setClearLlmKey(false);
+      setLlmBaseUrl(saved.base_url ?? "");
+      setLlmModelsText(saved.models.map((m) => m.id).join("\n"));
+      setLlmDefaultModel(saved.default_model ?? "");
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingLlm(false);
+    }
+  };
 
   const toggleScope = (scope: ClientScope) => {
     setSelectedScopes((prev) =>
@@ -239,13 +331,139 @@ export function SettingsView({ onOpenMenu }: SettingsViewProps) {
             </div>
           </section>
 
-          {hasScope("chat") && (
+          {(hasScope("chat") || hasScope("clients:manage")) && (
           <section className="card">
-            <h2 className="card-title">模型服务</h2>
+            <div className="row-between">
+              <h2 className="card-title">模型服务</h2>
+              {hasScope("clients:manage") && modelConfig ? (
+                <div className="row" style={{ gap: 6 }}>
+                  <span className="pill pill-muted">
+                    来源：{modelConfig.source === "db" ? "网页保存" : "环境变量"}
+                  </span>
+                  <span
+                    className={`pill ${modelConfig.has_api_key ? "pill-success" : "pill-muted"}`}
+                  >
+                    {modelConfig.has_api_key ? "已保存密钥" : "未配置密钥"}
+                  </span>
+                </div>
+              ) : null}
+            </div>
             <p className="card-subtitle">
-              此处配置仅用于服务端主助手对话、调度与摘要；各设备的本机 CLI 沿用各自独立配置。密钥保存在服务端，不在浏览器展示。
+              此处配置仅用于服务端主助手对话、调度与摘要；各设备的本机 CLI 沿用各自独立配置。密钥保存在服务端，不在浏览器回显。
             </p>
-            {!models || !models.configured ? (
+            {hasScope("clients:manage") ? (
+              <form
+                onSubmit={handleSaveLlm}
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                  paddingBottom: 14,
+                  borderBottom: "1px solid var(--wireyn-border)",
+                }}
+              >
+                <div className="field">
+                  <label htmlFor="llm-base-url">OpenAI 兼容 API Base URL</label>
+                  <input
+                    id="llm-base-url"
+                    type="url"
+                    className="input"
+                    placeholder="https://api.example.com/v1"
+                    value={llmBaseUrl}
+                    onChange={(e) => setLlmBaseUrl(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="llm-api-key">API Key（只写不回显，留空保留现有密钥）</label>
+                  <input
+                    id="llm-api-key"
+                    type="password"
+                    className="input"
+                    placeholder={
+                      modelConfig?.has_api_key ? "已保存密钥，如需更换请填写新密钥" : "输入 API Key"
+                    }
+                    value={llmApiKey}
+                    disabled={clearLlmKey}
+                    onChange={(e) => setLlmApiKey(e.target.value)}
+                    autoComplete="new-password"
+                  />
+                </div>
+                {modelConfig?.has_api_key ? (
+                  <label
+                    className="row"
+                    style={{
+                      fontSize: "var(--wireyn-text-caption)",
+                      color: "var(--wireyn-text-secondary)",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={clearLlmKey}
+                      onChange={(e) => setClearLlmKey(e.target.checked)}
+                    />
+                    <span>保存时清除已存储的 API Key</span>
+                  </label>
+                ) : null}
+                <div className="row">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={probingLlm || !llmBaseUrl.trim()}
+                    onClick={() => void handleProbeLlm()}
+                  >
+                    {probingLlm ? "拉取中…" : "测试并拉取模型"}
+                  </button>
+                  {probeMessage ? <span className="muted">{probeMessage}</span> : null}
+                </div>
+                {probedModels.length > 0 ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <span className="muted">点击切换要启用的模型：</span>
+                    <div className="row" style={{ gap: 6 }}>
+                      {probedModels.slice(0, 60).map((id) => {
+                        const selected = parseModelIdsInput(llmModelsText).includes(id);
+                        return (
+                          <button
+                            key={id}
+                            type="button"
+                            className={`chip ${selected ? "active" : ""}`}
+                            onClick={() => toggleProbedModel(id)}
+                          >
+                            {id}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+                <div className="field">
+                  <label htmlFor="llm-models">模型 ID 列表（每行一个或逗号分隔）</label>
+                  <textarea
+                    id="llm-models"
+                    className="textarea"
+                    placeholder="gpt-4.1-mini"
+                    value={llmModelsText}
+                    onChange={(e) => setLlmModelsText(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="llm-default-model">默认模型 ID</label>
+                  <input
+                    id="llm-default-model"
+                    type="text"
+                    className="input"
+                    placeholder="留空默认使用列表第一项"
+                    value={llmDefaultModel}
+                    onChange={(e) => setLlmDefaultModel(e.target.value)}
+                  />
+                </div>
+                <div className="row">
+                  <button type="submit" className="btn btn-primary btn-sm" disabled={savingLlm}>
+                    {savingLlm ? "保存中…" : "保存模型配置"}
+                  </button>
+                </div>
+              </form>
+            ) : null}
+            {!hasScope("chat") ? null : !models || !models.configured ? (
               <div className="muted">服务端尚未配置可用模型服务。</div>
             ) : (
               <div>

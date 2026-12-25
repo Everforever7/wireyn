@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 
@@ -22,18 +22,21 @@ use crate::{
     reconciler, store,
 };
 
+type ProbeRecord = Arc<Mutex<Option<(String, Option<String>)>>>;
+
 struct MockLlm {
-    config: LlmConfig,
+    config: RwLock<LlmConfig>,
     stream_chunks: Vec<String>,
     delay: Duration,
     tool_call_on_first: Mutex<Option<ToolCall>>,
     goal_decision: Mutex<Option<GoalDecision>>,
+    last_probe: ProbeRecord,
 }
 
 impl MockLlm {
     fn new(chunks: Vec<&str>) -> Self {
         Self {
-            config: LlmConfig::mock(
+            config: RwLock::new(LlmConfig::mock(
                 vec![
                     ModelInfo {
                         id: "mock-fast".to_owned(),
@@ -53,11 +56,12 @@ impl MockLlm {
                     },
                 ],
                 Some("mock-fast"),
-            ),
+            )),
             stream_chunks: chunks.into_iter().map(str::to_owned).collect(),
             delay: Duration::from_millis(5),
             tool_call_on_first: Mutex::new(None),
             goal_decision: Mutex::new(None),
+            last_probe: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -78,8 +82,31 @@ impl MockLlm {
 }
 
 impl LlmBackend for MockLlm {
-    fn config(&self) -> &LlmConfig {
-        &self.config
+    fn config(&self) -> LlmConfig {
+        self.config.read().unwrap().clone()
+    }
+
+    fn update_config(&self, next: LlmConfig) {
+        *self.config.write().unwrap() = next;
+    }
+
+    fn probe_models(
+        &self,
+        base_url: String,
+        api_key: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ModelInfo>>> + Send + '_>> {
+        let last_probe = self.last_probe.clone();
+        Box::pin(async move {
+            *last_probe.lock().unwrap() = Some((base_url, api_key));
+            Ok(vec![ModelInfo {
+                id: "probed-1".to_owned(),
+                label: "probed-1".to_owned(),
+                provider: "openai-compatible".to_owned(),
+                supports_streaming: true,
+                supports_tools: true,
+                available: true,
+            }])
+        })
     }
 
     fn stream_chat(
@@ -1190,5 +1217,189 @@ async fn healthz_is_accessible_without_auth() -> Result<()> {
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await?;
     assert_eq!(body, json!({ "status": "ok" }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_config_crud_persistence_scope_and_probe_key_isolation() -> Result<()> {
+    let llm = Arc::new(MockLlm::new(vec!["ok"]));
+    let last_probe = llm.last_probe.clone();
+    let (base, owner, db, _notify) = spawn_test_server(llm).await?;
+    let http = reqwest::Client::new();
+
+    // Create a chat-only client and a clients:manage client.
+    let chat_pair_code: Value = http
+        .post(format!("{base}/v1/clients/pairing"))
+        .bearer_auth(&owner)
+        .json(&json!({ "scopes": ["chat"] }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let chat_token: String = http
+        .post(format!("{base}/v1/clients/pair"))
+        .json(&json!({ "code": chat_pair_code["code"], "name": "chat-only" }))
+        .send()
+        .await?
+        .json::<Value>()
+        .await?["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let admin_pair_code: Value = http
+        .post(format!("{base}/v1/clients/pairing"))
+        .bearer_auth(&owner)
+        .json(&json!({ "scopes": ["chat", "clients:manage"] }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let admin_token: String = http
+        .post(format!("{base}/v1/clients/pair"))
+        .json(&json!({ "code": admin_pair_code["code"], "name": "admin-web" }))
+        .send()
+        .await?
+        .json::<Value>()
+        .await?["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // chat-only client is forbidden from managing or probing model config.
+    assert_eq!(
+        http.get(format!("{base}/v1/models/config"))
+            .bearer_auth(&chat_token)
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    assert_eq!(
+        http.put(format!("{base}/v1/models/config"))
+            .bearer_auth(&chat_token)
+            .json(&json!({ "base_url": "https://api.example.com/v1", "models": ["m1"] }))
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    assert_eq!(
+        http.post(format!("{base}/v1/models/probe"))
+            .bearer_auth(&chat_token)
+            .json(&json!({ "base_url": "https://api.example.com/v1" }))
+            .send()
+            .await?
+            .status(),
+        403
+    );
+
+    // Save config with secret key; verify raw key is never returned.
+    let saved_text = http
+        .put(format!("{base}/v1/models/config"))
+        .bearer_auth(&admin_token)
+        .json(&json!({
+            "base_url": "https://llm-a.example.com/v1/",
+            "api_key": "sk-super-secret-value",
+            "models": ["alpha", "beta", "alpha"],
+            "default_model": "beta"
+        }))
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(!saved_text.contains("sk-super-secret-value"));
+    let saved: Value = serde_json::from_str(&saved_text)?;
+    assert_eq!(saved["source"], "db");
+    assert_eq!(saved["configured"], true);
+    assert_eq!(saved["has_api_key"], true);
+    assert_eq!(saved["base_url"], "https://llm-a.example.com/v1");
+    assert_eq!(saved["default_model"], "beta");
+
+    // GET /v1/models immediately reflects the live update.
+    let models_resp: Value = http
+        .get(format!("{base}/v1/models"))
+        .bearer_auth(&chat_token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(models_resp["default_model"], "beta");
+    assert_eq!(models_resp["models"].as_array().unwrap().len(), 2);
+
+    // Probe same base_url reuses saved key.
+    let probe_same: Value = http
+        .post(format!("{base}/v1/models/probe"))
+        .bearer_auth(&admin_token)
+        .json(&json!({ "base_url": "https://llm-a.example.com/v1/", "use_saved_key": true }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(probe_same["ok"], true);
+    assert_eq!(
+        *last_probe.lock().unwrap(),
+        Some((
+            "https://llm-a.example.com/v1".to_owned(),
+            Some("sk-super-secret-value".to_owned())
+        ))
+    );
+
+    // Probe different base_url must NOT leak saved key.
+    let _probe_other: Value = http
+        .post(format!("{base}/v1/models/probe"))
+        .bearer_auth(&admin_token)
+        .json(&json!({ "base_url": "https://evil.example.com/v1", "use_saved_key": true }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        *last_probe.lock().unwrap(),
+        Some(("https://evil.example.com/v1".to_owned(), None))
+    );
+
+    // Empty api_key preserves saved key.
+    let preserved: Value = http
+        .put(format!("{base}/v1/models/config"))
+        .bearer_auth(&admin_token)
+        .json(&json!({
+            "base_url": "https://llm-a.example.com/v1",
+            "api_key": "",
+            "models": ["alpha"],
+            "default_model": "alpha"
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(preserved["has_api_key"], true);
+    assert_eq!(preserved["default_model"], "alpha");
+
+    // Reloading from SQLite restores persisted config cleanly.
+    {
+        let conn = db.lock().unwrap();
+        let reloaded = llm::LlmConfig::load_from_db_or_env(&conn);
+        assert_eq!(reloaded.source, "db");
+        assert!(reloaded.has_api_key());
+        assert_eq!(reloaded.available_ids(), vec!["alpha"]);
+        assert_eq!(reloaded.default_model(None).as_deref(), Some("alpha"));
+    }
+
+    // clear_api_key removes saved secret.
+    let cleared: Value = http
+        .put(format!("{base}/v1/models/config"))
+        .bearer_auth(&admin_token)
+        .json(&json!({
+            "base_url": "https://llm-a.example.com/v1",
+            "clear_api_key": true,
+            "models": ["alpha"],
+            "default_model": "alpha"
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(cleared["has_api_key"], false);
     Ok(())
 }
