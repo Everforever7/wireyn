@@ -8,20 +8,45 @@ Wireyn 是单实例、单用户的常驻私人助理。用户可以自行部署�
 
 Wireyn 是应用名，角色由用户定义。[P2 对话与目标](conversation.md)规定助手与 Worker 的分工，[移动端](mobile.md)说明汇报与活动的展示位置。
 
-## 建议的部署方式
+## 桌面应用与部署
+
+Wireyn Desktop 用一个安装包、一个托盘入口和一套更新机制提供三项能力。首次启动只需选择“创建新的助手”或“连接已有助手”。
+
+| 组件 | 运行与授权 |
+| --- | --- |
+| Client · 交互客户端 | 桌面与手机共享核心交互。控制其他设备所需的权限与开放本机资源的权限分开管理 |
+| Server · 助手服务 | 创建时在本机初始化。连接已有助手时复用该实例的唯一主服务，无需启动第二个服务 |
+| Node · 执行节点 | 桌面配对后默认运行，仅报告必要的在线状态和基础能力。目录、历史读取、命令等逐项在本机授权，可随时撤销 |
+
+关闭本机节点后仍可聊天和操作其他已授权设备。配对本身不授予资源访问权，客户端与节点分别使用独立凭据。服务与节点可以作为独立后台进程运行，也保留无图形界面的部署方式。
 
 ```mermaid
 flowchart TB
   Mobile["React Native + Expo · Android / iOS"] -->|HTTPS / WebSocket| Server
-  Web["React · Web / 后续 Tauri 桌面端"] -->|HTTPS / WebSocket| Server
-  Server["wireyn-server · Rust"] --> Store["实例数据与事件记录"]
+  subgraph Desktop["Wireyn Desktop · 单机承载示例"]
+    Client["桌面客户端"] -->|客户端接口| Server["wireyn-server · Rust"]
+    Node["wireyn-node · Rust"] <-->|节点主动连接| Server
+  end
+  Web["Web 客户端"] -->|HTTPS / WebSocket| Server
+  Server --> Store["实例数据与事件记录"]
   Server --> APIs["模型与已授权的外部服务"]
-  Node["wireyn-node · Rust"] <-->|节点主动建立加密连接| Server
+  Remote["其他已授权节点"] <-->|加密连接| Server
   Node --> Adapter["设备适配器"]
   Adapter --> Codex["Codex / 后续其他 Agent"]
 ```
 
-服务和节点可以同机运行，也可以将服务部署在 Linux 服务器，节点部署在 Windows 或 Linux 设备上。手机只承担交流、查看进度、审批和通知。手机离线时，已提交任务可继续运行。目标设备离线时，服务保留任务并报告状态。
+### 部署模式与模型边界
+
+按 `wireyn-server` 的运行位置，Wireyn 区分两种服务端部署模式（不单独维护“Server 留本机、VPS 仅做流量中继”的模式）：
+
+| 模式 | 服务位置与接入方式 | 适用场景与离线表现 |
+| --- | --- | --- |
+| **本机托管** | `wireyn-server` 随桌面应用运行在用户电脑；外部接入按需选择**局域网 / 私有组网**（如 Tailscale、WireGuard）或 **Cloudflare Tunnel（CF 模式）** | 零额外服务器成本，数据留在本机；局域网与 CF 本质同属本机托管，整机离线时服务随之不可达 |
+| **VPS 自托管（推荐 24/7）** | `wireyn-server` 以 **Docker** 部署在用户自己的 Linux VPS，由宿主机反向代理（Nginx、Caddy）提供 HTTPS 与无缓冲 SSE 转发 | 桌面端（Client + `wireyn-node` 主动外连）与手机均连接该唯一主服务；电脑关机时仍可聊天、查历史、排队任务并等待设备上线 |
+
+**模型调用分层**：`wireyn-server` 配置的模型服务仅用于主助手对话、工具调度、活动摘要与汇报；各电脑节点调用的本机 CLI（如 Codex 及后续其他 CLI）各自沿用本机独立的登录态、额度与模型配置，不强制经由服务端模型代理转发。
+
+手机离线时，已提交任务可继续运行。目标节点离线时，服务保留任务并报告状态。详见[执行设备规则](execution.md#执行设备)。
 
 ## 职责边界
 
