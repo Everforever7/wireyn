@@ -315,12 +315,12 @@ async fn run(token: String) -> Result<()> {
                         worker = Some(Worker::start(job, resolved_root));
                     }
                     Err(err) => {
-                        eprintln!("拒绝执行未授权工作目录任务 {}: {err:#}", job.task_id);
+                        eprintln!("拒绝执行工作目录无效的任务 {}: {err:#}", job.task_id);
                         db.push(
                             &job.run_id,
                             &Event::Finished {
                                 status: Outcome::Failed,
-                                message: "工作目录不在节点授权范围内".into(),
+                                message: "任务需要明确、可访问且已授权的绝对目录".into(),
                             },
                         )?;
                     }

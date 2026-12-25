@@ -6,6 +6,7 @@ mod llm;
 mod reconciler;
 mod store;
 mod threads;
+mod web;
 
 use std::{
     env,
@@ -21,7 +22,7 @@ use axum::{
     response::Response,
     routing::{delete, get, patch, post},
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -174,6 +175,7 @@ async fn revoke(
 #[derive(Deserialize)]
 struct Submit {
     device_id: String,
+    workspace: Option<String>,
     request_id: String,
     prompt: String,
 }
@@ -186,8 +188,15 @@ async fn submit(
     if !p.is_owner() {
         return Err(ApiError::forbidden("owner token required"));
     }
+    let workspace = s
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| ApiError::bad_request("workspace is required for a new Codex task"))?
+        .to_owned();
     app.query(move |db| {
-        Ok(json!({"task_id": store::submit(db, &s.request_id, &s.device_id, &s.prompt)?}))
+        Ok(json!({"task_id": store::submit_with_options(db, &s.request_id, &s.device_id, &s.prompt, Some(&workspace), None)?}))
     })
     .await
 }
@@ -420,6 +429,31 @@ async fn pair_client(State(app): State<App>, Json(p): Json<Pair>) -> ApiResult<V
         }))
     })
     .await
+}
+
+async fn current_client(
+    State(app): State<App>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<Value> {
+    app.query(move |db| client_profile(db, p)).await
+}
+
+fn client_profile(db: &Connection, p: Principal) -> Result<Value, ApiError> {
+    let Principal::Client { id, .. } = p else {
+        return Err(ApiError::forbidden(
+            "a paired client credential is required",
+        ));
+    };
+    let (name, scopes): (String, String) = db
+        .query_row(
+            "SELECT name, scopes FROM clients WHERE id = ?1 AND revoked = 0",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| ApiError::unauthorized("client revoked"))?;
+    let scopes: Vec<String> = serde_json::from_str(&scopes).map_err(ApiError::internal)?;
+    Ok(json!({ "kind": "client", "client_id": id, "name": name, "scopes": scopes }))
 }
 
 async fn list_clients(
@@ -664,9 +698,28 @@ async fn post_activity_action(
     Ok(Json(detail))
 }
 
+pub(crate) fn resolve_bind_addr(raw: Option<&str>) -> anyhow::Result<std::net::IpAddr> {
+    let value = raw.map(str::trim).filter(|s| !s.is_empty());
+    match value {
+        None => Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        Some(s) => s
+            .parse::<std::net::IpAddr>()
+            .map_err(|e| anyhow::anyhow!("invalid WIREYN_BIND '{s}': {e}")),
+    }
+}
+
+async fn healthz() -> Json<Value> {
+    Json(json!({"status": "ok"}))
+}
+
 // ---------- Router builder ----------
 
+#[cfg(test)]
 pub(crate) fn build_router(app: App) -> Router {
+    build_router_with_web(app, None)
+}
+
+pub(crate) fn build_router_with_web(app: App, web: Option<web::WebAssets>) -> Router {
     let protected = Router::new()
         // P1 device & task management
         .route("/v1/pairing", post(issue))
@@ -686,6 +739,7 @@ pub(crate) fn build_router(app: App) -> Router {
         .route("/v1/tasks/{id}/actions", post(control))
         // P2 client credential management
         .route("/v1/clients/pairing", post(issue_client))
+        .route("/v1/clients/me", get(current_client))
         .route("/v1/clients", get(list_clients))
         .route("/v1/clients/{id}", delete(revoke_client))
         // P2 identity & models
@@ -720,23 +774,37 @@ pub(crate) fn build_router(app: App) -> Router {
             authenticate_principal,
         ));
 
-    protected
+    let router = protected
+        .route("/healthz", get(healthz))
         .route("/v1/pair", post(pair))
         .route("/v1/clients/pair", post(pair_client))
         .route(
             "/v1/sync",
             post(sync).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
-        .with_state(app)
+        .with_state(app);
+    if let Some(assets) = web {
+        router.fallback_service(axum::routing::any(web::serve).with_state(assets))
+    } else {
+        router
+    }
+}
+
+fn validate_admin_token(token: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        token.trim() == token
+            && token.len() >= 32
+            && token.is_ascii()
+            && token != "replace-with-random-32-plus-ascii-chars",
+        "use a random ASCII admin token (32+ bytes)"
+    );
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let token = env::var("WIREYN_ADMIN_TOKEN")?;
-    anyhow::ensure!(
-        token.trim() == token && token.len() >= 32 && token.is_ascii(),
-        "use a random ASCII admin token (32+ bytes)"
-    );
+    validate_admin_token(&token)?;
     let path = PathBuf::from(
         env::var_os("WIREYN_SERVER_DB").unwrap_or_else(|| "data/server.sqlite".into()),
     );
@@ -747,7 +815,8 @@ async fn main() -> anyhow::Result<()> {
     let port = env::var("WIREYN_PORT")
         .unwrap_or_else(|_| "8787".into())
         .parse::<u16>()?;
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let bind = resolve_bind_addr(env::var("WIREYN_BIND").ok().as_deref())?;
+    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
     let llm: Arc<dyn LlmBackend> = Arc::new(OpenAiBackend::from_env()?);
     let mut db = Connection::open(&path)?;
     // Guard startup recovery against another server using this database on a different port.
@@ -774,7 +843,14 @@ async fn main() -> anyhow::Result<()> {
         notify,
         thread_notify: Arc::new(Notify::new()),
     };
-    let router = build_router(app);
+    let web_assets = env::var_os("WIREYN_WEB_DIR")
+        .filter(|s| !s.is_empty())
+        .map(web::WebAssets::from_dir)
+        .transpose()?;
+    if let Some(ref assets) = web_assets {
+        eprintln!("Wireyn serving web UI from {}", assets.display_info());
+    }
+    let router = build_router_with_web(app, web_assets);
     eprintln!("Wireyn listening on {}", listener.local_addr()?);
     axum::serve(listener, router).await?;
     Ok(())

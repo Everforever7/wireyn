@@ -542,6 +542,8 @@ async fn p2c_activity_lifecycle_approval_dedup_report_and_legacy() -> Result<()>
         function: ToolFunctionCall {
             name: "delegate_activity".to_owned(),
             arguments: json!({
+                "device_id": "home-pc",
+                "workspace": "/projects/save",
                 "title": "检查存档问题",
                 "goal": "定位并修复重复提交",
                 "done_criteria": "定位问题并说明结果",
@@ -566,6 +568,8 @@ async fn p2c_activity_lifecycle_approval_dedup_report_and_legacy() -> Result<()>
         let mut conn = db.lock().unwrap();
         let code = auth::issue(&conn)?;
         let (id, tok) = auth::pair(&mut conn, &code, "Home PC")?;
+        conn.execute("UPDATE devices SET id = 'home-pc' WHERE id = ?1", [&id])?;
+        let id = "home-pc".to_owned();
         store::submit(&conn, "legacy-req", &id, "旧版P1独立任务")?;
         (id, tok)
     };
@@ -638,6 +642,7 @@ async fn p2c_activity_lifecycle_approval_dedup_report_and_legacy() -> Result<()>
                 instance_id: "pc1".into(),
                 capabilities: vec![
                     "managed".into(),
+                    "history".into(),
                     "approval".into(),
                     "steer".into(),
                     "interrupt".into(),
@@ -943,16 +948,18 @@ async fn codex_history_list_read_and_resume_guard() -> Result<()> {
         let code = auth::issue(&conn)?;
         auth::pair(&mut conn, &code, "MultiRoot PC")?
     };
-    let roots = || vec![
-        WorkspaceInfo {
-            path: r"S:\Projects\wireyn".into(),
-            name: "wireyn".into(),
-        },
-        WorkspaceInfo {
-            path: r"S:\Projects\other".into(),
-            name: "other".into(),
-        },
-    ];
+    let roots = || {
+        vec![
+            WorkspaceInfo {
+                path: r"S:\Projects\wireyn".into(),
+                name: "wireyn".into(),
+            },
+            WorkspaceInfo {
+                path: r"S:\Projects\other".into(),
+                name: "other".into(),
+            },
+        ]
+    };
     let idle_thread = ExternalThreadSummary {
         thread_id: "th-idle".into(),
         title: "重构存档逻辑".into(),
@@ -1014,7 +1021,9 @@ async fn codex_history_list_read_and_resume_guard() -> Result<()> {
 
     // Filter threads by cwd and keyword.
     let filtered: Value = http
-        .get(format!("{base}/v1/devices/{dev_id}/threads?cwd=S%3A%5CProjects%5Cwireyn&q=%E5%AD%98%E6%A1%A3"))
+        .get(format!(
+            "{base}/v1/devices/{dev_id}/threads?cwd=S%3A%5CProjects%5Cwireyn&q=%E5%AD%98%E6%A1%A3"
+        ))
         .bearer_auth(&owner)
         .send()
         .await?
@@ -1100,7 +1109,9 @@ async fn codex_history_list_read_and_resume_guard() -> Result<()> {
 
     // Active thread guard: 409 thread_possibly_active without force_if_active.
     let blocked = http
-        .post(format!("{base}/v1/devices/{dev_id}/threads/th-active/resume"))
+        .post(format!(
+            "{base}/v1/devices/{dev_id}/threads/th-active/resume"
+        ))
         .bearer_auth(&owner)
         .json(&json!({ "request_id": "res-act-1", "prompt": "continue" }))
         .send()
@@ -1129,7 +1140,9 @@ async fn codex_history_list_read_and_resume_guard() -> Result<()> {
 
     // Force resuming creates an Activity + P1 job carrying workspace and resume_thread_id.
     let forced = http
-        .post(format!("{base}/v1/devices/{dev_id}/threads/th-active/resume"))
+        .post(format!(
+            "{base}/v1/devices/{dev_id}/threads/th-active/resume"
+        ))
         .bearer_auth(&owner)
         .json(&json!({
             "request_id": "res-act-ok",
@@ -1163,5 +1176,19 @@ async fn codex_history_list_read_and_resume_guard() -> Result<()> {
     };
     assert_eq!(job.workspace.as_deref(), Some(r"S:\Projects\other"));
     assert_eq!(job.resume_thread_id.as_deref(), Some("th-active"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn healthz_is_accessible_without_auth() -> Result<()> {
+    let llm = Arc::new(MockLlm::new(vec!["ok"]));
+    let (base, _owner, _db, _notify) = spawn_test_server(llm).await?;
+    let resp = reqwest::Client::new()
+        .get(format!("{base}/healthz"))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await?;
+    assert_eq!(body, json!({ "status": "ok" }));
     Ok(())
 }

@@ -663,13 +663,13 @@ pub fn assistant_tools() -> Vec<Value> {
                         "goal": { "type": "string", "description": "Clear goal statement" },
                         "done_criteria": { "type": "string", "description": "Evidence needed to consider the goal complete" },
                         "constraints": { "type": "array", "items": { "type": "string" } },
-                        "device_id": { "type": "string", "description": "Target paired device ID if known or specified" },
-                        "workspace": { "type": "string", "description": "Authorized project directory path on the device, if specified" },
+                        "device_id": { "type": "string", "description": "Required paired device ID identified from the request or task context" },
+                        "workspace": { "type": "string", "description": "Absolute project path on the target device, required unless resuming an existing thread" },
                         "resume_thread_id": { "type": "string", "description": "Existing idle Codex thread ID to resume instead of starting a new thread" },
                         "prompt": { "type": "string", "description": "Actionable first-step prompt for the device worker" },
                         "notify_on_complete": { "type": "boolean", "description": "Report back to this session when finished" }
                     },
-                    "required": ["title", "goal", "prompt"]
+                    "required": ["device_id", "title", "goal", "prompt"]
                 }
             }
         }),
@@ -684,7 +684,8 @@ pub fn assistant_tools() -> Vec<Value> {
                         "device_id": { "type": "string" },
                         "cwd": { "type": "string" },
                         "q": { "type": "string" }
-                    }
+                    },
+                    "required": ["device_id"]
                 }
             }
         }),

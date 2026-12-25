@@ -1,0 +1,90 @@
+# Wireyn Server Nginx 反向代理模板
+#
+# 安全提示：
+# - WIREYN_ADMIN_TOKEN 仅保存在 VPS 本机，不要嵌入移动端或桌面远端客户端。
+# - 生成配对码时，请在 VPS 本机通过 http://127.0.0.1:8787 调用管理接口。
+# - 使用 envsubst 渲染本模板时，填好 WIREYN_DOMAIN 和 WIREYN_HOST_PORT。
+# - 外部 Web 登录只使用一次性配对码或可在管理端撤销的客户端令牌。
+
+limit_req_zone $binary_remote_addr zone=wireyn_pairing:10m rate=10r/m;
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${WIREYN_DOMAIN};
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name ${WIREYN_DOMAIN};
+
+    ssl_certificate     /etc/letsencrypt/live/${WIREYN_DOMAIN}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${WIREYN_DOMAIN}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:wireyn_tls:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header Permissions-Policy "camera=(), geolocation=(), microphone=()" always;
+    add_header Content-Security-Policy "default-src 'self'; base-uri 'none'; connect-src 'self'; font-src 'self' data:; form-action 'self'; frame-ancestors 'none'; img-src 'self' data: blob:; object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:" always;
+
+    # 覆盖 /v1/sync 的 16 MiB 请求体上限
+    client_max_body_size 20m;
+
+    # 限制配对码兑换和签发接口被暴力枚举。
+    location ~ ^/v1/(pair|pairing|clients/pair|clients/pairing)$ {
+        limit_req zone=wireyn_pairing burst=5 nodelay;
+        proxy_pass http://127.0.0.1:${WIREYN_HOST_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # SSE 流式回复接口：关闭缓冲与缓存，延长读超时（服务端每 15s 发送心跳）
+    location ~ ^/v1/sessions/[^/]+/messages/[^/]+/stream$ {
+        proxy_pass http://127.0.0.1:${WIREYN_HOST_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # Web 服务不应暴露部署配置、数据库快照或备份归档。
+    location ~ (^|/)\.(?!well-known/) {
+        return 404;
+    }
+
+    location ~* \.(sqlite(?:3)?|db|db-wal|db-shm|bak|tar|tgz|gz)$ {
+        return 404;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:${WIREYN_HOST_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+    }
+}

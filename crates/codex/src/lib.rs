@@ -76,7 +76,8 @@ impl AuthorizedRoots {
         Ok(Self { canonical, display })
     }
 
-    pub fn primary(&self) -> &Path {
+    /// Bootstrap only for history RPCs. Never select a task directory here.
+    fn history_rpc_dir(&self) -> &Path {
         &self.canonical[0]
     }
 
@@ -102,9 +103,11 @@ impl AuthorizedRoots {
     }
 
     pub fn resolve(&self, requested: Option<&str>) -> Result<PathBuf> {
-        let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(self.primary().to_path_buf());
-        };
+        let raw = requested
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("缺少任务工作目录")?;
+        ensure!(Path::new(raw).is_absolute(), "任务工作目录必须是绝对路径");
         let canon = Path::new(raw)
             .canonicalize()
             .with_context(|| format!("无法访问工作目录: {raw}"))?;
@@ -695,7 +698,7 @@ pub async fn list_threads(
     roots: &AuthorizedRoots,
     limit: u32,
 ) -> Result<Vec<ExternalThreadSummary>> {
-    let (child, mut rpc) = spawn_rpc(roots.primary()).await?;
+    let (child, mut rpc) = spawn_rpc(roots.history_rpc_dir()).await?;
     let target = limit.clamp(1, 200) as usize;
     let result = async {
         let mut out: Vec<ExternalThreadSummary> = Vec::new();
@@ -753,7 +756,7 @@ pub async fn list_threads(
 pub async fn read_thread(roots: &AuthorizedRoots, thread_id: &str) -> Result<ExternalThreadDetail> {
     let tid = thread_id.trim();
     ensure!(!tid.is_empty(), "thread_id 不能为空");
-    let (child, mut rpc) = spawn_rpc(roots.primary()).await?;
+    let (child, mut rpc) = spawn_rpc(roots.history_rpc_dir()).await?;
     let res = rpc
         .start(
             "thread/read",
@@ -934,7 +937,7 @@ mod tests {
             .join("bin")
             .join("codex.exe");
         std::fs::create_dir_all(nested_exe.parent().unwrap()).unwrap();
-        std::fs::write(&npm_dir.join("codex.cmd"), b"@echo off\n").unwrap();
+        std::fs::write(npm_dir.join("codex.cmd"), b"@echo off\n").unwrap();
         std::fs::write(&nested_exe, b"stub").unwrap();
 
         let path_env = std::env::join_paths([&npm_dir]).unwrap();
@@ -962,6 +965,19 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_target_directory_only() {
+        let path = std::env::current_dir().unwrap();
+        let roots = AuthorizedRoots::from_paths(std::slice::from_ref(&path)).unwrap();
+        for missing in [None, Some(" "), Some(".")] {
+            assert!(roots.resolve(missing).is_err());
+        }
+        assert_eq!(
+            roots.resolve(path.to_str()).unwrap(),
+            path.canonicalize().unwrap()
+        );
     }
 
     #[test]

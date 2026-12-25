@@ -588,8 +588,8 @@ export function createClient(base: string, token: string, options: CreateClientO
       request<{ revoked: true }>("/devices/" + encodeURIComponent(id), "DELETE"),
     tasks: () => request<Task[]>("/tasks"),
     task: (id: string, after = 0) => request<Snapshot>(item(id) + "?after=" + after),
-    submit: (device_id: string, request_id: string, prompt: string) =>
-      request<{ task_id: string }>("/tasks", "POST", { device_id, request_id, prompt }),
+    submit: (device_id: string, request_id: string, prompt: string, workspace: string) =>
+      request<{ task_id: string }>("/tasks", "POST", { device_id, request_id, prompt, workspace }),
     cancel: (id: string) => request<{ cancelled: true }>(item(id), "DELETE"),
     control: (id: string, request_id: string, command: Command) =>
       request<{ accepted: true }>(item(id) + "/actions", "POST", { request_id, command }),
@@ -603,6 +603,8 @@ export function createClient(base: string, token: string, options: CreateClientO
       ),
     pairClient: (code: string, name: string) =>
       request<ClientPairResult>("/clients/pair", "POST", { code, name }),
+    currentClient: () =>
+      request<Pick<ClientPairResult, "client_id" | "name" | "scopes"> & { kind: "client" }>("/clients/me"),
     clients: () => request<ClientCredential[]>("/clients"),
     revokeClient: (id: string) =>
       request<{ revoked: true }>("/clients/" + encodeURIComponent(id), "DELETE"),

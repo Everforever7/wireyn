@@ -71,6 +71,7 @@ fn id() -> String {
     Uuid::new_v4().to_string()
 }
 
+#[cfg(test)]
 pub fn submit(db: &Connection, request: &str, device: &str, prompt: &str) -> Result<String> {
     submit_with_options(db, request, device, prompt, None, None)
 }

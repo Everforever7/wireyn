@@ -1,0 +1,44 @@
+name: vps
+
+services:
+  wireyn-server:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: wireyn-server:local
+    container_name: wireyn-server
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    stop_grace_period: 30s
+    environment:
+      WIREYN_BIND: "0.0.0.0"
+      WIREYN_PORT: "8787"
+      WIREYN_SERVER_DB: "/data/server.sqlite"
+      WIREYN_WEB_DIR: "/srv/wireyn-web"
+      WIREYN_ADMIN_TOKEN: "${WIREYN_ADMIN_TOKEN:?set WIREYN_ADMIN_TOKEN in deploy/vps/.env}"
+      WIREYN_LLM_BASE_URL: "${WIREYN_LLM_BASE_URL:-}"
+      WIREYN_LLM_API_KEY: "${WIREYN_LLM_API_KEY:-}"
+      WIREYN_LLM_DEFAULT_MODEL: "${WIREYN_LLM_DEFAULT_MODEL:-}"
+      WIREYN_LLM_MODELS: "${WIREYN_LLM_MODELS:-}"
+    ports:
+      - "127.0.0.1:${WIREYN_HOST_PORT:?set WIREYN_HOST_PORT in deploy/vps/.env}:8787"
+    volumes:
+      - wireyn-data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  wireyn-data:
+    name: ${WIREYN_DATA_VOLUME:-vps_wireyn-data}

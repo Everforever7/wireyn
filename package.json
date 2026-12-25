@@ -6,11 +6,15 @@
     "apps/*"
   ],
   "scripts": {
-    "typecheck": "npm run typecheck:client && npm run typecheck:mobile",
+    "typecheck": "npm run typecheck:client && npm run typecheck:mobile && npm run typecheck:web",
     "typecheck:client": "tsc -p packages/client --noEmit",
     "typecheck:mobile": "tsc -p apps/mobile --noEmit",
+    "typecheck:web": "tsc -p apps/web --noEmit",
+    "dev:web": "npm run dev -w @wireyn/web",
+    "build:web": "npm run build -w @wireyn/web",
     "test:client": "node --test packages/client/src/client.test.ts",
-    "test:mobile": "node --test apps/mobile/src/logic/logic.test.ts apps/mobile/src/logic/stability.test.ts"
+    "test:mobile": "node --test apps/mobile/src/logic/logic.test.ts apps/mobile/src/logic/stability.test.ts",
+    "test:web": "npm run test -w @wireyn/web"
   },
   "devDependencies": {
     "typescript": "~5.9.3"

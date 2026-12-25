@@ -70,12 +70,14 @@ cargo run --locked -p wireyn-node
 | DELETE /v1/clients/{id} | 撤销客户端令牌 |
 | GET /v1/devices | 查看设备、在线状态与能力 |
 | DELETE /v1/devices/{id} | 撤销节点并取消未派发任务 |
-| POST /v1/tasks | 提交 device_id、request_id、prompt，返回 task_id |
+| POST /v1/tasks | 提交 device_id、request_id、prompt 和 workspace（目标设备的绝对路径），返回 task_id |
 | GET /v1/tasks | 最近 100 个任务 |
 | GET /v1/tasks/{id}?after=0 | 任务状态、最多 100 条后续事件及当前待审批 ID |
 | DELETE /v1/tasks/{id} | 仅取消排队任务 |
 | POST /v1/tasks/{id}/actions | 提交 request_id 和 command，详见 [Command](../packages/client/src/index.ts) |
 | POST /v1/sync | 节点 Bearer 令牌，上传事件并接收游标、任务或动作 |
+
+直接提交新任务的旧调用方需补充 `workspace`。缺失或空白时服务返回 400。节点在执行前检查绝对路径和授权边界，包含旧队列中的任务。历史查询仅使用内部启动目录，续聊从已确认的线程取得路径。
 
 客户端为每次新操作生成独立请求 ID。网络重试复用相同 ID 和参数。相同 ID 对应不同参数时返回 409。操作被接受只表示已记录，不能据此断言工具已执行或中断成功。审批需展示原始 approval 事件中的参数，核对 pending 和到期时间后再操作。服务端与节点均检查有效期。
 
